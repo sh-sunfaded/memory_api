@@ -57,6 +57,21 @@ app.get("/healthz", async (c) => {
   return c.json({ status: "ok" });
 });
 
+// --- 診断: env変数の「有無」だけ返す(値は返さない)。検収が済んだら削る ---
+app.get("/envcheck", (c) => {
+  const names = [
+    "DATABASE_URL", "EMBEDDING_BASE_URL", "EMBEDDING_API_KEY", "EMBEDDING_MODEL",
+    "CRON_SECRET", "GITHUB_WEBHOOK_SECRET", "GITHUB_TOKEN",
+    "SLACK_SIGNING_SECRET", "SLACK_BOT_TOKEN",
+    "DEFAULT_SCOPE_TYPE", "DEFAULT_SCOPE_ID", "SIM_THRESHOLD", "RATE_LIMIT_PER_HOUR",
+  ];
+  const present: Record<string, boolean> = {};
+  for (const n of names) present[n] = (process.env[n] ?? "").length > 0;
+  return c.json({ present, node: process.version, region: process.env.AWS_REGION ?? null });
+});
+
+app.onError((e, c) => conflictOrError(c, c.error ?? e));
+
 // --- 書込（§5.1: 409摩擦 / 冪等 / レート制限） ---
 app.post("/memory", requireWrite, async (c) => {
   const token = c.get("token");
@@ -152,7 +167,7 @@ app.post("/cron/ttl-sweep", cronGuard, async (c) => c.json({ expired: await ttlS
 app.get("/cron/audit-export", cronGuard, async (c) => c.json({ exported: await auditExport() }));
 app.post("/cron/audit-export", cronGuard, async (c) => c.json({ exported: await auditExport() }));
 
-// --- 書き口IP: GitHub issue → 記憶（同期bot, §4） ---
+// --- 書き口: GitHub issue → 記憶（同期bot, §4） ---
 app.post("/hooks/github", async (c) => {
   const raw = await c.req.raw.clone().text();
   if (!verifyGithubSignature(raw, c.req.header("x-hub-signature-256"))) {
