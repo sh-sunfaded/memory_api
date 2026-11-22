@@ -3,9 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import "dotenv/config";
 import { randomBytes } from "node:crypto";
-import { db } from "./index";
-import { apiTokens } from "./schema";
-import { hashToken } from "../lib/auth";
+import { apiTokens, db, hashToken } from "../../api/[...path]";
 
 // トークン発行: npm run token -- <name> <read|write|admin>
 // secret は二度と表示されない（DB には sha256 ハッシュのみ置く）

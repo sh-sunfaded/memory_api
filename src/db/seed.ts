@@ -3,8 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import "dotenv/config";
 import { readFile } from "node:fs/promises";
-import { createMemory } from "../lib/memories";
-import { WriteMemory } from "../lib/zod";
+import { createMemory, WriteMemory } from "../../api/[...path]";
 
 // 設計対話の決定を種として流し込む（ADRへのURLが根拠になる）
 async function main() {
@@ -14,7 +13,7 @@ async function main() {
   for (const item of rows) {
     const parsed = WriteMemory.safeParse(item);
     if (!parsed.success) {
-      console.error("skip (invalid):", item.title, "→", parsed.error.issues[0]?.message);
+      console.error("skip (invalid):", item.title, "->", parsed.error.issues[0]?.message);
       fail++;
       continue;
     }
@@ -23,7 +22,7 @@ async function main() {
       ok++;
       console.log("seeded:", row.id, row.title);
     } catch (e) {
-      console.error("skip (conflict):", item.title, "→", e instanceof Error ? e.message : e);
+      console.error("skip (conflict):", item.title, "->", e instanceof Error ? e.message : e);
       fail++;
     }
   }

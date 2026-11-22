@@ -3,10 +3,11 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import "dotenv/config";
 import { serve } from "@hono/node-server";
-import { app } from "./api/app";
+import { app } from "../api/[...path]";
 
-// ローカル開発サーバー。"vercel dev" は dev スクリプトの再帰呼び出しで
-// DEV_RECURSIVE_INVOCATION に落ちるので、素の node-server で app を直に立てる。
+// ローカル開発サーバー。server 本体は api/[...path].ts に統合済み。
+// "vercel dev" は dev スクリプトの再帰呼び出しで DEV_RECURSIVE_INVOCATION に落ちるので、
+// 素の node-server で app を直に立てる。
 const port = Number(process.env.PORT ?? 3000);
 serve({ fetch: app.fetch, port }, (info) => {
   console.log("memory_api dev -> http://localhost:" + info.port + "/healthz");

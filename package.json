@@ -3,10 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "tsx watch src/serve.ts",
-    "build": "esbuild src/entry.ts --bundle --platform=node --format=esm --target=node24 --outfile=api/index.js",
     "typecheck": "tsc --noEmit",
     "db:push": "drizzle-kit push",
     "db:studio": "drizzle-kit studio",
@@ -26,10 +27,8 @@
     "@types/node": "^22.10.2",
     "dotenv": "^16.4.7",
     "drizzle-kit": "^0.30.1",
-    "esbuild": "^0.25.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
-    "vercel": "^39.2.6",
     "zod-to-json-schema": "^3.24.0"
   }
 }

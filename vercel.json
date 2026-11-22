@@ -1,24 +1,11 @@
 {
-  "functions": {
-    "api/index.js": {
-      "maxDuration": 60,
-      "memory": 1024
-    }
-  },
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": { "api/*.ts": { "maxDuration": 60, "memory": 1024 } },
   "rewrites": [
-    {
-      "source": "/(.*)",
-      "destination": "/api"
-    }
+    { "source": "/(.*)", "destination": "/api/$1" }
   ],
   "crons": [
-    {
-      "path": "/cron/ttl-sweep",
-      "schedule": "0 * * * *"
-    },
-    {
-      "path": "/cron/audit-export",
-      "schedule": "0 21 * * *"
-    }
+    { "path": "/cron/ttl-sweep", "schedule": "0 * * * *" },
+    { "path": "/cron/audit-export", "schedule": "0 21 * * *" }
   ]
 }

@@ -4,12 +4,12 @@
 import "dotenv/config";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { zodToJsonSchema } from "zod-to-json-schema";
-import { CorrectMemory, ContextQuery, SearchMemory, WriteMemory } from "../lib/zod";
+import { CorrectMemory, ContextQuery, SearchMemory, WriteMemory } from "../../api/[...path]";
 
 // AI読み口（MCP/Function Calling）の inputSchema を zod から生成。
 // 型は zod に一本化（§12.1 防衛条項2: 型の重複を持たない）。
 // NOTE: zod-to-json-schema 3.24 は zod 3.24 の内部型に追従していないため
-// cast で通す。ランタイムは _.parse ベースなので動作に影響なし。
+// cast で通す。ランタイムは zod の .parse ベースなので動作に影響なし。
 const S = (s: never) => zodToJsonSchema(s);
 
 const tools = [

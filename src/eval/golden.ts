@@ -3,11 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import "dotenv/config";
 import { readFile } from "node:fs/promises";
-import { searchMemories } from "../lib/memories";
-import { SearchMemory } from "../lib/zod";
+import { SearchMemory, searchMemories } from "../../api/[...path]";
 
 // golden評価: data/golden.csv（q,expected_id）を埋め込み検索に通し、
-// top-1 / top-3 命中率を出す。本番DBではなく Neon の eval ブランチ对着で実行するのが正しい作法。
+// top-1 / top-3 命中率を出す。10件未満は参考値、GATE は30件体制から効く（ADR-0001）。
 const GATE_TOP1 = 0.7;
 const GATE_TOP3 = 0.9;
 
@@ -33,7 +32,7 @@ async function main() {
     const ids = res.results.map((r) => r.id);
     if (ids[0] === expected) top1++;
     if (ids.includes(expected)) top3++;
-    else misses.push(q + " → got: " + (ids[0] ?? "(none)"));
+    else misses.push(q + " -> got: " + (ids[0] ?? "(none)"));
   }
 
   const top1Rate = top1 / lines.length;
