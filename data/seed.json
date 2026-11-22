@@ -65,7 +65,6 @@
     "scope": { "type": "project", "id": "memory_api" },
     "title": "埋め込みモデルはenvで固定し、混在させない",
     "content": "埋め込みモデル名は EMBEDDING_MODEL で一元管理する。検索と書込が同じモデルでなければ類似度は無意味なので、行にも embedding_model を記録する。",
-    "reason": null,
     "evidence": [{ "kind": "document", "ref": "https://github.com/sh-sunfaded/memory_api/blob/main/src/lib/embedding.ts" }],
     "tags": ["infra"]
   },
@@ -75,7 +74,6 @@
     "scope": { "type": "project", "id": "memory_api" },
     "title": "golden クエリを30件に育てる（現状6件）",
     "content": "本番実測（reference_logs の実際の検索）からgolden クエリを集め、30件に育てる。ゲート（top-1 0.7 / top-3 0.9）は30件以上で判定する。",
-    "reason": null,
     "evidence": [{ "kind": "document", "ref": "https://github.com/sh-sunfaded/memory_api/blob/main/docs/adr/0001-gate-driven-six-week-plan.md" }],
     "ttl_days": 14,
     "tags": ["eval"]
