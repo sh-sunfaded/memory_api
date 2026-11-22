@@ -1,0 +1,9 @@
+{
+  "functions": {
+    "api/[[...route]].ts": { "maxDuration": 1800, "memory": 1024 }
+  },
+  "crons": [
+    { "path": "/cron/ttl-sweep", "schedule": "0 * * * *" },
+    { "path": "/cron/audit-export", "schedule": "0 21 * * *" }
+  ]
+}
