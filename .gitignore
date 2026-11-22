@@ -6,3 +6,4 @@ node_modules/
 drizzle/meta/
 *.log
 mcp/tools.json
+.idea/
