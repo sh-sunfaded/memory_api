@@ -2,20 +2,19 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import { and, eq, inArray, isNotNull, lte, sql } from "drizzle-orm";
-import type { MemoryRow } from "../db/schema";
+import { db } from "../db";
+import { memories, memoryRevisions, type MemoryRow } from "../db/schema";
 import { ConflictError } from "./errors";
 import { embed } from "./embedding";
 import { similarActives } from "./guard";
 import type { CorrectInput, SearchInput, WriteMemoryInput } from "./zod";
-import { db } from "../db";
-import { memories, memoryRevisions, type MemoryRow } from "../db/schema";
 
 export function simThreshold(): number {
   return Number(process.env.SIM_THRESHOLD ?? "0.85");
 }
 
-function snapshot(row: MemoryRow): unknown {
-  return JSON.parse(JSON.stringify(row));
+function snapshot(row: MemoryRow): object {
+  return JSON.parse(JSON.stringify(row)) as object;
 }
 
 // API応答の姿（embedding は出さない, §5.1）
@@ -66,8 +65,7 @@ export async function createMemory(
         .where(and(eq(memories.id, input.supersedes), eq(memories.status, "active")))
         .limit(1);
       if (!old) {
-        throw new ConflictError("supersedes-target-not-active",
-          [], "supersedes 対象が active でない");
+        throw new ConflictError("supersedes-target-not-active", [], "supersedes 対象が active でない");
       }
       await tx.update(memories)
         .set({ status: "superseded", updatedAt: new Date() })
@@ -75,11 +73,11 @@ export async function createMemory(
       await tx.insert(memoryRevisions).values({
         memoryId: old.id,
         revision: old.revision,
-        snapshot: snapshot(old) as object,
+        snapshot: snapshot(old),
         event: "supersede",
         changedBy: createdBy,
         changedAt: new Date(),
-        note: "superseded by: " + (input.title ?? ""),
+        note: "superseded by: " + input.title,
       });
     }
 
@@ -118,7 +116,7 @@ export async function correctMemory(
     await tx.insert(memoryRevisions).values({
       memoryId: old.id,
       revision: old.revision,
-      snapshot: snapshot(old) as object,
+      snapshot: snapshot(old),
       event: "correct",
       changedBy,
       changedAt: new Date(),
@@ -126,7 +124,7 @@ export async function correctMemory(
     });
 
     const nextEmbedding = patch.content
-      ? (await embed(old.title + "\n" + patch.content))
+      ? await embed(old.title + "\n" + patch.content)
       : null;
 
     const [row] = await tx.update(memories).set({
@@ -157,7 +155,7 @@ export async function deleteMemory(id: string, changedBy: string): Promise<Memor
     await tx.insert(memoryRevisions).values({
       memoryId: old.id,
       revision: old.revision,
-      snapshot: snapshot(old) as object,
+      snapshot: snapshot(old),
       event: "delete",
       changedBy,
       changedAt: new Date(),
@@ -201,27 +199,17 @@ export async function searchMemories(p: SearchInput) {
     matched_by: ["semantic"] as string[],
     model,
     results: rows.map((r) => ({
-      ...memViewLite(r),
+      id: r.id,
+      type: r.type,
+      title: r.title,
+      content: r.content,
+      reason: r.reason,
+      evidence: r.evidence,
+      trust: r.trust,
+      supersedes: r.supersedes,
+      valid_from: r.validFrom.toISOString(),
       similarity: Number(r.similarity),
     })),
-  };
-}
-
-function memViewLite(r: {
-  id: string; type: string; title: string; content: string;
-  reason: string | null; evidence: unknown; trust: string;
-  supersedes: string | null; validFrom: Date;
-}) {
-  return {
-    id: r.id,
-    type: r.type,
-    title: r.title,
-    content: r.content,
-    reason: r.reason,
-    evidence: r.evidence,
-    trust: r.trust,
-    supersedes: r.supersedes,
-    valid_from: r.validFrom.toISOString(),
   };
 }
 
@@ -234,8 +222,8 @@ export async function buildContext(scope: { type: string; id: string }, maxItems
     .where(and(eq(memories.status, "active"), eq(memories.type, "decision"),
       eq(memories.scopeType, scope.type), eq(memories.scopeId, scope.id)))
     .orderBy(sql`valid_from DESC`).limit(maxItems);
-  const items = [...constraints, ...decisions].slice(0, maxItems + constraints.length);
-  const chars = items.reduce((n, r) => n + r.title.length + r.content.length, 0);
+  const chars = [...constraints, ...decisions]
+    .reduce((n, r) => n + r.title.length + r.content.length, 0);
   return {
     scope,
     constraints: constraints.map(memView),

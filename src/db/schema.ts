@@ -71,7 +71,7 @@ export const apiTokens = pgTable("api_tokens", {
 export const idempotencyKeys = pgTable("idempotency_keys", {
   key: text("key").primaryKey(),
   response: jsonb("response").notNull(),
-  createdAt: timestamp("created_at", { withZone: false, withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
 });
 
 // serverless にはプロセスメモリが無いのでレート制限はDBベース（§12.5）
