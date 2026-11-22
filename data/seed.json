@@ -14,7 +14,6 @@
     "type": "decision",
     "scope": { "type": "project", "id": "memory_api" },
     "title": "書き口はGitHub issueフォーム、正本はこのAPIに一本化する",
-    "内容": null,
     "content": "人間は慣れた場所にしか書かない。書き口をGitHub issueフォームに置き、ラベルで正本側に同期する（同期botは片方向 GitHub→API）。Slackbotは検索口専用。",
     "reason": "書く場所を1つに絞り、書く都度の摩擦を最小にするため。GitHubは根拠のpermalinkを自前で持つ。",
     "evidence": [{ "kind": "document", "ref": "https://github.com/sh-sunfaded/memory_api/blob/main/docs/adr/0002-github-as-write-front.md" }],
@@ -36,7 +35,7 @@
     "scope": { "type": "project", "id": "memory_api" },
     "title": "個人情報・顧客機密を記憶に書いてはならない",
     "content": "PII（氏名・連絡先・認証情報）および顧客の機密情報を記憶APIに書くことは禁止。票面（issueフォーム・ドキュメント）にも同じ文言を置く。",
-    "reason": "記憶は複製と検索が容易である。统计漏洩の最大の源泉は保持そのものだから防ぐのは書く段階しかない。",
+    "reason": "記憶は複製と検索が容易である。統計漏洩の最大の源泉は保持そのものだから防ぐのは書く段階しかない。",
     "evidence": [{ "kind": "document", "ref": "https://github.com/sh-sunfaded/memory_api/blob/main/docs/adr/0006-security-is-day-one.md" }],
     "tags": ["security"]
   },
