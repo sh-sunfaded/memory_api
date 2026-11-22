@@ -7,27 +7,31 @@ import { zodToJsonSchema } from "zod-to-json-schema";
 import { CorrectMemory, ContextQuery, SearchMemory, WriteMemory } from "../lib/zod";
 
 // AI読み口（MCP/Function Calling）の inputSchema を zod から生成。
-// 型は zod に一本化（§12.1 防衛条項2: 型の重複を持たない）
+// 型は zod に一本化（§12.1 防衛条項2: 型の重複を持たない）。
+// NOTE: zod-to-json-schema 3.24 は zod 3.24 の内部型に追従していないため
+// cast で通す。ランタイムは _.parse ベースなので動作に影響なし。
+const S = (s: never) => zodToJsonSchema(s);
+
 const tools = [
   {
     name: "memory_search",
     description: "記憶を意味検索して「なぜ」に答える。判断前に必ず呼ぶ。",
-    inputSchema: zodToJsonSchema(SearchMemory),
+    inputSchema: S(SearchMemory as never),
   },
   {
     name: "memory_context",
     description: "前提の要約（制約＋直近の決定）を取得。会話の冒頭で渡す。",
-    inputSchema: zodToJsonSchema(ContextQuery),
+    inputSchema: S(ContextQuery as never),
   },
   {
     name: "memory_write",
     description: "決定・事実・制約・好み・TODOを書く。decisionはevidence+reason必須。類似0.85超は409で差し戻される。",
-    inputSchema: zodToJsonSchema(WriteMemory.omit({ id: true })),
+    inputSchema: S(WriteMemory.omit({ id: true }) as never),
   },
   {
     name: "memory_correct",
     description: "記憶を訂正する。旧内容はrevision履歴にsnapshotとして残る。",
-    inputSchema: zodToJsonSchema(CorrectMemory),
+    inputSchema: S(CorrectMemory as never),
   },
 ];
 

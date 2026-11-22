@@ -5,7 +5,7 @@
   "type": "module",
   "engines": { "node": ">=20" },
   "scripts": {
-    "dev": "vercel dev",
+    "dev": "tsx watch src/serve.ts",
     "typecheck": "tsc --noEmit",
     "db:push": "drizzle-kit push",
     "db:studio": "drizzle-kit studio",
@@ -21,6 +21,7 @@
     "zod": "^3.24.1"
   },
   "devDependencies": {
+    "@hono/node-server": "^1.13.7",
     "@types/node": "^22.10.2",
     "dotenv": "^16.4.7",
     "drizzle-kit": "^0.30.1",
