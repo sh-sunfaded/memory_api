@@ -11,11 +11,12 @@ AIのための記憶API。決定・事実・制約・好み・TODOを、根拠�
 
 ## 成分
 
-- **API**: Hono + TypeScript（zod入力検査、型はzodに一本化）
-- **DB**: Neon PostgreSQL + pgvector（drizzle / 単位: memories, memory_revisions, api_tokens, idempotency_keys, ratelimits, reference_logs）
+- **API**: Hono + TypeScript（zod入力検査、型はzodに一本化）。server本体は `api/[...path].ts` の1ファイル（self-contained、ADR-0007）
+- **DB**: Neon PostgreSQL + pgvector（drizzle / テーブル: memories, memory_revisions, api_tokens, idempotency_keys, ratelimits, reference_logs）
 - **host**: Vercel（Node Functions, cron 2本: ttl-sweep毎時 / audit-export日次）
 - **書き口**: GitHub issueフォーム（`.github/ISSUE_TEMPLATE/memory.yml`）→ 同期bot（webhook, 片方向 GitHub→API）
 - **読み口**: MCP/Function Calling（`npm run mcp` で inputSchema 生成）と Slack /why
+- **埋め込み**: Gemini `gemini-embedding-001` → `api/embeddings.ts` adapterが1536次元に縮小してOpenAI型で供給（ADR-0007）
 
 ## セットアップ
 
@@ -48,55 +49,70 @@ npm run token -- slack-read read        # 検索用
 ### 3. seed（任意。設計対話の決定が正本化される）
 
 ```bash
-EMBEDDING_BASE_URL=... EMBEDDING_API_KEY=... EMBEDDING_MODEL=... npm run db:seed
+EMBEDDING_BASE_URL=https://memoryapi-o9h1.vercel.app/api \
+EMBEDDING_API_KEY=<Geminiキー> EMBEDDING_MODEL=gemini-embedding-001 npm run db:seed
 ```
+
+本番のadapter（`/api/embeddings`）を指せば、ローカルのseed/evalでもそのまま動く（ADR-0007）。
 
 ## Vercel へのdeploy
 
-1. [vercel.com](https://vercel.com) でこのリポジトリをimport（framework: Other）
-2. Environment Variables に `.env.example` の一式を設定（CRON_SECRET も）
-3. Deploy。 `vercel.json` の crons が自動で登録される
-   - `maxDuration: 1800` がbeta要件で蹴られた場合は 900 / 300 に下げる
+本番: **https://memoryapi-o9h1.vercel.app** （project: `apps-builder-lab/memory_api-o9h1`）
+
+- **ビルドステップなし**。repoにpushした形のままdeployする（ADR-0007）:
+
+```bash
+vercel link --yes --project memory_api-o9h1
+vercel deploy --prod
+```
+
+- Environment Variables に `.env.example` の一式を設定（CRON_SECRET も）。Gemini運用時の埋め込み3点:
+  - `EMBEDDING_API_KEY` = AI Studio (aistudio.google.com/apikey) で発行したキー（`AIza...`、ASCIIのみ）
+  - `EMBEDDING_BASE_URL` = `https://<本番host>/api`（自deploymentのadapter）
+  - `EMBEDDING_MODEL` = `gemini-embedding-001`（1536次元でvector(1536)と一致）
+- `vercel.json` の crons が自動で登録される。functions設定は `api/*.ts` / maxDuration 60 / memory 1024
 
 ## bots
 
 ### GitHub（書き口）
 
-1. Issueを作る → Settings → Webhooks → `<deploy URL>/hooks/github`
+1. Issueを作る → Settings → Webhooks → `https://memoryapi-o9h1.vercel.app/hooks/github`
 2. secret = GITHUB_WEBHOOK_SECRET（content type: application/json）
 3. issueに `memory` ラベル + `type:decision` 等を付けると取り込まれる
 4. 409類似が出た場合は `memory:conflict` ラベルが付く（GITHUB_TOKEN設定時）
 
 ### Slack（検索口）
 
-1. Slack App で slash command `/why` を作る → Request URL: `<deploy URL>/hooks/slack`
+1. Slack App で slash command `/why` を作る → Request URL: `https://memoryapi-o9h1.vercel.app/hooks/slack`
 2. Signing Secret = SLACK_SIGNING_SECRET
 
 ## 動作確認
 
 ```bash
 # 書込（decision は evidence+reason が必須）
-curl -X POST https://< deployments >.vercel.app/memory \
+curl -X POST https://memoryapi-o9h1.vercel.app/memory \
   -H "Authorization: Bearer $AI_WRITER_TOKEN" -H "content-type: application/json" \
   -d '{"type":"decision","scope":{"type":"project","id":"memory_api"},"title":"...","content":"...","reason":"...","evidence":[{"kind":"document","ref":"https://..."}]}'
 
 # 類似0.85超の書込 → 409 + candidates が返る（ADR-0004）
 
 # 検索
-curl -X POST .../memory/search -H "Authorization: Bearer $TOKEN" \
+curl -X POST https://memoryapi-o9h1.vercel.app/memory/search \
+  -H "Authorization: Bearer $TOKEN" -H "content-type: application/json" \
   -d '{"scope":{"type":"project","id":"memory_api"},"q":"なぜNeonなのか"}'
 
 # 前提の要約（制約+決定）
-curl ".../memory/context?scope_id=memory_api" -H "Authorization: Bearer $TOKEN"
+curl "https://memoryapi-o9h1.vercel.app/memory/context?scope_id=memory_api" \
+  -H "Authorization: Bearer $TOKEN"
 ```
 
 ## golden評価（Neonブランチで）
 
 ```bash
 neonctl branches create --name eval
-DATABASE_URL="<eval branch POOLED URL>" EMBEDDING_...=... npm run db:push
-DATABASE_URL="<eval branch POOLED URL>" EMBEDDING_...=... npm run db:seed
-DATABASE_URL="<eval branch POOLED URL>" EMBEDDING_...=... npm run eval
+DATABASE_URL="<eval branch POOLED URL>" npm run db:push
+DATABASE_URL="<eval branch POOLED URL>" EMBEDDING_BASE_URL=https://memoryapi-o9h1.vercel.app/api EMBEDDING_API_KEY=... EMBEDDING_MODEL=gemini-embedding-001 npm run db:seed
+DATABASE_URL="<eval branch POOLED URL>" EMBEDDING_BASE_URL=https://memoryapi-o9h1.vercel.app/api EMBEDDING_API_KEY=... EMBEDDING_MODEL=gemini-embedding-001 npm run eval
 ```
 
 30件未満は参考値表示。30件以上でゲート判定（top-1 0.7 / top-3 0.9、ADR-0001）。
