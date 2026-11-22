@@ -848,17 +848,7 @@ app.get("/healthz", async (c) => {
 });
 
 // --- 診断: env変数の「有無」だけ返す(値は返さない)。検収が済んだら削る ---
-app.get("/envcheck", (c) => {
-  const names = [
-    "DATABASE_URL", "EMBEDDING_BASE_URL", "EMBEDDING_API_KEY", "EMBEDDING_MODEL",
-    "CRON_SECRET", "GITHUB_WEBHOOK_SECRET", "GITHUB_TOKEN",
-    "SLACK_SIGNING_SECRET", "SLACK_BOT_TOKEN",
-    "DEFAULT_SCOPE_TYPE", "DEFAULT_SCOPE_ID", "SIM_THRESHOLD", "RATE_LIMIT_PER_HOUR",
-  ];
-  const present: Record<string, boolean> = {};
-  for (const n of names) present[n] = (process.env[n] ?? "").length > 0;
-  return c.json({ present, node: process.version, region: process.env.AWS_REGION ?? null });
-});
+
 
 app.onError((e, c) => conflictOrError(c, c.error ?? e));
 
