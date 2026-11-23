@@ -399,6 +399,22 @@ export interface SimilarCandidate {
   similarity: number;
 }
 
+// 近傍索引の探索窓 (M05, 2026-11-23 実測): pgvector の HNSW 索引は
+// WHERE フィルタを無視して「全体での近傍 ef_search 件」しか返さないため、
+// スコープ絞り込み対象の行が索引の近傍圏外だと 0 件に化す (CI 実測: 質問
+// ベクトルがランダム方向だと漏れる)。pgvector 0.8+ の iterative scan は
+// フィルタを通過する行が揃うまで探索を継続するので、ここを全近傍参照の
+// 前段に置く。未対応バージョンでは設定を諦めて従来の近似に戻す。
+// SET LOCAL なので効果は tx 内に閉じ、接続プールに設定は残さない。
+async function vectorScan<T>(fn: (tx: TxT) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx) => {
+    try {
+      await tx.execute(sql`SET LOCAL hnsw.iterative_scan = strict_order`);
+    } catch { /* pgvector < 0.8: GUC が無い。近似のまま諦める */ }
+    return fn(tx);
+  });
+}
+
 // 書込直前の近傍検査（§5.1: 類似0.85超は409差し戻し）。
 // excludeId は訂正時の自分自身の除外に使う (M03)。
 export async function similarActives(
@@ -410,7 +426,7 @@ export async function similarActives(
 ): Promise<SimilarCandidate[]> {
   const vecJson = JSON.stringify(vec);
   const excludeSql = excludeId ? sql` AND id <> ${excludeId}::uuid` : sql``;
-  const rows = await db.execute(sql`
+  const rows = await vectorScan((tx) => tx.execute(sql`
     SELECT id, type, title, valid_from,
            1 - (embedding <=> ${vecJson}::vector) AS similarity
     FROM memories
@@ -807,7 +823,10 @@ export async function searchMemories(p: SearchInput) {
     p.types && p.types.length > 0 ? inArray(memories.type, p.types) : undefined,
     p.as_of ? lte(memories.validFrom, new Date(p.as_of)) : undefined,
   ].filter(Boolean);
-  const rows = await db.select({
+  // 近傍索引の窓を通す (vectorScan, M05): HNSW はフィルタ (scope/trust 等) を
+  // 無視して全体近傍のみ返すので、 iterative scan なしでは該当行が 0 件に
+  // なる実測があった。ここも tx 内で SET LOCAL してから同じ接続で読む。
+  const rows = await vectorScan((tx) => tx.select({
     id: memories.id,
     type: memories.type,
     title: memories.title,
@@ -821,7 +840,7 @@ export async function searchMemories(p: SearchInput) {
   }).from(memories)
     .where(and(...conds))
     .orderBy(sql`embedding <=> ${vecJson}::vector`)
-    .limit(p.limit);
+    .limit(p.limit));
   return {
     matched_by: ["semantic"] as string[],
     model,

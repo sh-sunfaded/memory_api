@@ -36,10 +36,11 @@ describe("M03: PATCH (correct) の再ガード・再埋め込み・規則再適�
       token: t.reader,
       body: { scope: scope("m03-title"), q: "旧件名の記憶\n" + content, limit: 5 },
     });
-    // 診断 (M05赤追跡): 類似度検査の前段で、外れた場合に生応答をレポートへ残す
-    if (stale.status !== 200 || !Array.isArray(stale.json?.results)) {
-      throw new Error("DIAG stale search: status=" + stale.status + " body=" + stale.text);
-    }
+    // 近傍索引 (HNSW) はフィルタを無視して全体近傍しか返さないため、
+    // 質問ベクトルがランダム方向だとスコープ内の行が 0 件に化す実測が
+    // あった (M05)。取りこぼしゼロは検索の契約なので強く検査する。
+    expect(stale.status).toBe(200);
+    expect(stale.json?.results?.length).toBe(1);
     expect(Number(stale.json?.results?.[0]?.similarity)).toBeLessThan(0.85);
   });
 
