@@ -206,8 +206,8 @@ const TtlDays = z.number().int().min(1).max(3650);
 // 破損させないための鍵。戻り値は違反メッセージの配列 (空なら健全)。
 export function typeRuleIssues(v: {
   type: string;
-  ttl_days: number | null | undefined;
-  reason: string | null | undefined;
+  ttl_days?: number | null | undefined;
+  reason?: string | null | undefined;
   evidence: EvidenceItem[];
 }): string[] {
   const issues: string[] = [];
