@@ -201,6 +201,33 @@ export const Evidence = z.array(ResolvableRef).max(10);
 const TtlDays = z.number().int().min(1).max(3650);
 
 // §5.1 の入力規則を型の層で守る
+// type別の業務規則 (§5.1)。WriteMemoryのsuperRefineとcorrectMemoryの再適用
+// (M03 2026-11-23) が同じ規則を見るための一元化点。PATCHで本体の姿を
+// 破損させないための鍵。戻り値は違反メッセージの配列 (空なら健全)。
+export function typeRuleIssues(v: {
+  type: string;
+  ttl_days: number | null | undefined;
+  reason: string | null | undefined;
+  evidence: EvidenceItem[];
+}): string[] {
+  const issues: string[] = [];
+  if (v.type === "decision") {
+    if (v.evidence.length === 0) {
+      issues.push("type=decision は evidence が必須 (§5.1)");
+    }
+    if (v.reason == null || v.reason.trim() === "") {
+      issues.push("type=decision は reason が必須 (§5.1)");
+    }
+  }
+  if (v.type === "constraint" && v.ttl_days != null) {
+    issues.push("type=constraint は TTL を持てない (§5.1: 制約は消えない)");
+  }
+  if (v.type === "todo" && v.ttl_days == null) {
+    issues.push("type=todo は ttl_days が必須 (§5.1: 未解決TODOは自然消滅)");
+  }
+  return issues;
+}
+
 export const WriteMemory = z.object({
   id: z.string().uuid().optional(), // seed等の固定ID用。通常は省略
   type: MemoryType,
@@ -214,19 +241,9 @@ export const WriteMemory = z.object({
   confirm: z.boolean().default(false),
   tags: z.array(z.string().max(50)).max(10).default([]),
 }).superRefine((v, ctx) => {
-  if (v.type === "decision") {
-    if (v.evidence.length === 0) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["evidence"], message: "type=decision は evidence が必須 (§5.1)" });
-    }
-    if (!v.reason || v.reason.trim() === "") {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["reason"], message: "type=decision は reason が必須 (§5.1)" });
-    }
-  }
-  if (v.type === "constraint" && v.ttl_days != null) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["ttl_days"], message: "type=constraint は TTL を持てない (§5.1: 制約は消えない)" });
-  }
-  if (v.type === "todo" && (v.ttl_days == null || v.ttl_days === undefined)) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["ttl_days"], message: "type=todo は ttl_days が必須 (§5.1: 未解決TODOは自然消滅)" });
+  for (const msg of typeRuleIssues(v)) {
+    const path = msg.includes("evidence") ? "evidence" : msg.includes("reason") ? "reason" : "ttl_days";
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message: msg });
   }
   if (v.supersedes && v.confirm) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["confirm"], message: "supersedes と confirm は排他 (§5.1)" });
@@ -355,21 +372,24 @@ export interface SimilarCandidate {
   similarity: number;
 }
 
-// 書込直前の近傍検査（§5.1: 類似0.85超は409差し戻し）
+// 書込直前の近傍検査（§5.1: 類似0.85超は409差し戻し）。
+// excludeId は訂正時の自分自身の除外に使う (M03)。
 export async function similarActives(
   scope: { type: string; id: string },
   vec: number[],
   threshold: number,
   k = 5,
+  excludeId?: string,
 ): Promise<SimilarCandidate[]> {
   const vecJson = JSON.stringify(vec);
+  const excludeSql = excludeId ? sql` AND id <> ${excludeId}::uuid` : sql``;
   const rows = await db.execute(sql`
     SELECT id, type, title, valid_from,
            1 - (embedding <=> ${vecJson}::vector) AS similarity
     FROM memories
     WHERE status = 'active' AND embedding IS NOT NULL
       AND scope_type = ${scope.type}
-      AND scope_id = ${scope.id}
+      AND scope_id = ${scope.id}${excludeSql}
     ORDER BY embedding <=> ${vecJson}::vector
     LIMIT ${k}`);
   return (rows as unknown as SimilarCandidate[])
@@ -520,40 +540,80 @@ export async function createMemory(
 }
 
 // --- 訂正: snapshot を残して revision+1（§3.2/§5.1） ---
+// M03 (2026-11-23): 訂正後の本体の姿に書込ルールを再適用する。
+// 旧実装は (a) 類似ガードを素通り、(b) titleだけの変更で再埋め込みしない、
+// (c) 制約にTTLを付けられる、(d) 決定からevidence/reasonを抜ける、の4点が
+// PATCH経由で破れる道だった。以後マージ後の姿が全規則を通ってから書く。
 export async function correctMemory(
   id: string,
   patch: CorrectInput,
   changedBy: string,
 ): Promise<MemoryRow> {
+  // まず現状を読んでマージ後の姿を確定する (ガードはtx外で先に済ませる)
+  const [old] = await db.select().from(memories)
+    .where(and(eq(memories.id, id), eq(memories.status, "active"))).limit(1);
+  if (!old) throw new ConflictError("target-not-active", [], "対象が active でない");
+
+  const merged = {
+    title: patch.title ?? old.title,
+    content: patch.content ?? old.content,
+    reason: patch.reason === undefined ? old.reason : patch.reason,
+    evidence: patch.evidence ?? old.evidence,
+    ttl_days: patch.ttl_days === undefined
+      ? (old.expiresAt ? Math.ceil((old.expiresAt.getTime() - Date.now()) / 86400000) : null)
+      : patch.ttl_days,
+  };
+
+  // (c)+(d): type別規則 (§5.1) をマージ後の姿に再適用
+  const issues = typeRuleIssues({
+    type: old.type,
+    ttl_days: merged.ttl_days,
+    reason: merged.reason,
+    evidence: merged.evidence,
+  });
+  if (issues.length > 0) throw new ApiError(400, "validation", issues.join(" / "));
+
+  // (b): title か content が変わるなら必ず新しい埋め込みを作る
+  const reEmbed = patch.title !== undefined || patch.content !== undefined;
+  const next = reEmbed ? await embed(merged.title + "\n" + merged.content) : null;
+
+  // (a): 訂正後の姿で近傍ガードを掛け直す (自分自身は除外)
+  if (next) {
+    const near = await similarActives(
+      { type: old.scopeType, id: old.scopeId },
+      next.embedding,
+      simThreshold(),
+      5,
+      old.id,
+    );
+    if (near.length > 0) throw new ConflictError("similar-actives", near);
+  }
+
   return db.transaction(async (tx) => {
-    const [old] = await tx.select().from(memories)
+    const [locked] = await tx.select().from(memories)
       .where(and(eq(memories.id, id), eq(memories.status, "active"))).limit(1)
       .for("update");
-    if (!old) throw new ConflictError("target-not-active", [], "対象が active でない");
-    assertEvent(old.status, "correct");
-    const rev = await nextRevision(tx, old.id, old.revision);
+    if (!locked) throw new ConflictError("target-not-active", [], "対象が active でない");
+    assertEvent(locked.status, "correct");
+    const rev = await nextRevision(tx, locked.id, locked.revision);
 
     await tx.insert(memoryRevisions).values({
-      memoryId: old.id,
+      memoryId: locked.id,
       revision: rev,
-      snapshot: snapshot(old),
+      snapshot: snapshot(locked),
       event: "correct",
       changedBy,
       changedAt: new Date(),
       note: patch.note ?? null,
     });
 
-    const nextEmbedding = patch.content
-      ? await embed(old.title + "\n" + patch.content)
-      : null;
-
     const [row] = await tx.update(memories).set({
-      title: patch.title ?? old.title,
-      content: patch.content ?? old.content,
-      reason: patch.reason === undefined ? old.reason : patch.reason,
-      evidence: patch.evidence ?? old.evidence,
-      embedding: nextEmbedding?.embedding ?? old.embedding,
-      embeddingModel: nextEmbedding?.model ?? old.embeddingModel,
+      title: merged.title,
+      content: merged.content,
+      reason: merged.reason,
+      evidence: merged.evidence,
+      embedding: next?.embedding ?? old.embedding,
+      embeddingModel: next?.model ?? old.embeddingModel,
       expiresAt: patch.ttl_days === undefined
         ? old.expiresAt
         : patch.ttl_days === null
