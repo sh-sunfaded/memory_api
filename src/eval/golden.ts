@@ -5,11 +5,14 @@ import "dotenv/config";
 import { readFile } from "node:fs/promises";
 import { SearchMemory, searchMemories } from "../../api/[...path]";
 
-// golden評価 v2 (2026-11-23, さくらコンテスト準備):
+// golden評価 v2.1 (2026-11-23, さくらコンテスト準備):
 //   - CSV は2形式を取る。旧: q,expected_id / 新: q,scope,expected_id (scopeは"type:id")
 //   - 各検索の所要時間を測り、p50/p95 を報告する(移管前後の比較資料)
 //   - 埋め込みリクエスト数を計上する(無料枠の予算表の種)
 //   - --json を付けると report/ に機械可読レポートを書き出す
+//   - v2.1: zod却下時にissuesを印刷(原因が1行で見える)。Secretプレースホルダー
+//     ([SENSITIVE], vercel env pull は Secret 値を埋めない仕様)を事前検出して即fail。
+//     1問も実行できなかったら0点のまま通さず exit 2。
 // GATE は30件体制から効く(ADR-0001)。判定条件は旧版と同一。
 const GATE_TOP1 = 0.7;
 const GATE_TOP3 = 0.9;
@@ -82,6 +85,16 @@ function percentile(sorted: number[], p: number): number {
 
 async function main() {
   const asJson = process.argv.includes("--json");
+
+  // Secretプレースホルダーの事前検出(vercel env pull は Secret 値を埋めない)
+  for (const name of ["EMBEDDING_BASE_URL", "EMBEDDING_API_KEY", "EMBEDDING_MODEL"]) {
+    const v = process.env[name];
+    if (!v || v.includes("[SENSITIVE]")) {
+      console.error("ENV-FAIL: " + name + " が未設定か [SENSITIVE] プレースホルダー。Vercel は Secret 値を pull しない(仕様)。ダッシュボードから .env へ手で貼ること");
+      process.exit(2);
+    }
+  }
+
   const rows = await loadGolden();
   if (rows.length === 0) { console.error("golden.csv に有効行が無い"); process.exit(1); }
 
@@ -92,7 +105,12 @@ async function main() {
 
   for (const row of rows) {
     const parsed = SearchMemory.safeParse({ scope: row.scope, q: row.q, limit: 3 });
-    if (!parsed.success) { console.error("invalid query: " + row.q); continue; }
+    if (!parsed.success) {
+      // 却下理由を1行で見えるようにする(v2.1)
+      console.error("invalid query: " + row.q
+        + "\n  issues: " + JSON.stringify(parsed.error.issues));
+      continue;
+    }
     const t0 = performance.now();
     const res = await searchMemories(parsed.data);
     const ms = performance.now() - t0;
@@ -104,6 +122,11 @@ async function main() {
     if (hit3) top3++;
     else misses.push(row.q + " -> got: " + (ids[0] ?? "(none)"));
     perQuery.push({ q: row.q, hit, top3_hit: hit3, ms: Math.round(ms) });
+  }
+
+  if (latencies.length === 0) {
+    console.error("検索が1件も実行できなかった(env・入力の問題)。上の ENV-FAIL / invalid 行を参照のこと");
+    process.exit(2);
   }
 
   const top1Rate = top1 / rows.length;
