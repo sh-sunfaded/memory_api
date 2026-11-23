@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import "dotenv/config";
 import { readFile } from "node:fs/promises";
-import { createMemory, WriteMemory } from "../../api/[...path]";
+import { createMemory, parseBody, WriteMemory, writeRuleIssues } from "../../api/[...path]";
 
 // 設計対話の決定を種として流し込む（ADRへのURLが根拠になる）
 const main = async () => {
@@ -11,9 +11,11 @@ const main = async () => {
   const rows = JSON.parse(raw) as Array<Record<string, unknown>>;
   let ok = 0, fail = 0;
   for (const item of rows) {
-    const parsed = WriteMemory.safeParse(item);
-    if (!parsed.success) {
-      console.error("skip (invalid):", item.title, "->", parsed.error.issues[0]?.message);
+    const parsed = parseBody(WriteMemory)(item);
+    const rules = parsed.success ? writeRuleIssues(parsed.data) : [];
+    if (!parsed.success || rules.length > 0) {
+      console.error("skip (invalid):", item.title, "->",
+        parsed.success ? rules[0].message : parsed.error.issues[0]?.message);
       fail++;
       continue;
     }

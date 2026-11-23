@@ -31,12 +31,11 @@ import {
   customType, index, integer, jsonb, pgEnum, pgTable, primaryKey, text, timestamp, uuid,
 } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { Clock, Effect } from "effect";
+import { Clock, Effect, Schema, SchemaIssue } from "effect";
 import { createMiddleware } from "hono/factory";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import postgres from "postgres";
-import { z } from "zod";
 
 // ===== schema (src/db/schema.ts) =====
 
@@ -47,7 +46,10 @@ export const vector1536 = customType<{ data: number[]; driverData: string }>({
   fromDriver(value: string): number[] { return JSON.parse(value); },
 });
 
-export type EvidenceItem = { kind: string; ref: string; quote?: string }
+// M07b: Effect Schema v4 は decode 出力を readonly で返す (配列も要素も)。
+// zod 時代の mutable 型に合わせる代わりに DB 境界の型も readonly に据えた。
+// (insert/update への代入は問題無い。evidence を突然変異させる経路は無い)
+export type EvidenceItem = { readonly kind: string; readonly ref: string; readonly quote?: string }
 
 export const memoryType = pgEnum("memory_type", ["decision", "fact", "constraint", "preference", "todo"]);
 export const memoryStatus = pgEnum("memory_status", ["active", "superseded", "expired", "deleted"]);
@@ -62,7 +64,7 @@ export const memories = pgTable("memories", {
   title: text("title").notNull(),
   content: text("content").notNull(),
   reason: text("reason"),
-  evidence: jsonb("evidence").$type<EvidenceItem[]>().notNull().default([]),
+  evidence: jsonb("evidence").$type<readonly EvidenceItem[]>().notNull().default([]),
   embedding: vector1536("embedding"),
   embeddingModel: text("embedding_model"),
   trust: trustLevel("trust").notNull().default("provisional"),
@@ -180,36 +182,43 @@ export class ConflictError extends ApiError {
   ) { super(409, "similar-memories", message, { subtype }); }
 }
 
-// ===== validators (src/lib/zod.ts) =====
+// ===== validators (src/lib/zod.ts → Effect Schema v4, M07b) =====
+// zod → Schema 置換の約束:
+//   - 構造検査 (型・長さ・値域・UUID) は Schema。decode 既定は zod と同じく
+//     過剰プロパティ_strip (onExcessProperty:"ignore")。errors:"all" で多項収集。
+//   - defaults は withDecodingDefaultKey (キー欠損時に既定値を decode 充填)。
+//   - 業務規則 (typeRuleIssues・排他・空訂正) は decode 後の素のTS関数が見る。
+//     superRefine 相当は持たせない (§5.1 規則の一元化点は typeRuleIssues)。
+//   - 400 detail は新契約 { path, message }[] (旧 zod issue 形とは違う)。
 
-export const MemoryType = z.enum(["decision", "fact", "constraint", "preference", "todo"]);
-export type MemoryTypeT = z.infer<typeof MemoryType>;
+export const MemoryType = Schema.Literals(["decision", "fact", "constraint", "preference", "todo"]);
+export type MemoryTypeT = typeof MemoryType["Type"];
 
-export const Scope = z.object({
-  type: z.enum(["project", "user"]),
-  id: z.string().min(1).max(100),
+export const Scope = Schema.Struct({
+  type: Schema.Literals(["project", "user"]),
+  id: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(100)),
 });
-export type ScopeT = z.infer<typeof Scope>;
+export type ScopeT = typeof Scope["Type"];
 
 // 根拠: 必ず「解決可能な参照」。permalink / URL / チケットID（ADR-0005）
-export const ResolvableRef = z.object({
-  kind: z.enum(["conversation", "issue", "pull_request", "ticket", "url", "document"]),
-  ref: z.string().min(1).max(2000),
-  quote: z.string().max(2000).optional(),
+export const ResolvableRef = Schema.Struct({
+  kind: Schema.Literals(["conversation", "issue", "pull_request", "ticket", "url", "document"]),
+  ref: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2000)),
+  quote: Schema.optional(Schema.String.check(Schema.isMaxLength(2000))),
 });
-export const Evidence = z.array(ResolvableRef).max(10);
+export const Evidence = Schema.Array(ResolvableRef).check(Schema.isMaxLength(10));
 
-const TtlDays = z.number().int().min(1).max(3650);
+const TtlDays = Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: 3650 }));
 
-// §5.1 の入力規則を型の層で守る
-// type別の業務規則 (§5.1)。WriteMemoryのsuperRefineとcorrectMemoryの再適用
+// §5.1 の入力規則を decode 後の型の層で守る
+// type別の業務規則 (§5.1)。WriteMemoryの検査とcorrectMemoryの再適用
 // (M03 2026-11-23) が同じ規則を見るための一元化点。PATCHで本体の姿を
 // 破損させないための鍵。戻り値は違反メッセージの配列 (空なら健全)。
 export const typeRuleIssues = (v: {
   type: string;
   ttl_days?: number | null | undefined;
   reason?: string | null | undefined;
-  evidence: EvidenceItem[];
+  evidence: readonly EvidenceItem[];
 }): string[] => {
   const issues: string[] = [];
   if (v.type === "decision") {
@@ -229,84 +238,166 @@ export const typeRuleIssues = (v: {
   return issues;
 }
 
-export const WriteMemory = z.object({
-  id: z.string().uuid().optional(), // seed等の固定ID用。通常は省略
+export const WriteMemory = Schema.Struct({
+  id: Schema.optional(Schema.String.check(Schema.isUUID())), // seed等の固定ID用。通常は省略
   type: MemoryType,
   scope: Scope,
-  title: z.string().min(1).max(200),
-  content: z.string().min(1).max(10000),
-  reason: z.string().max(5000).optional(),
-  evidence: Evidence.default([]),
-  supersedes: z.string().uuid().optional(),
-  ttl_days: TtlDays.nullable().optional(),
-  confirm: z.boolean().default(false),
-  dry_run: z.boolean().default(false), // 予行演習 (#5, M05): 保存せずに衝突だけ見る
-  tags: z.array(z.string().max(50)).max(10).default([]),
-}).superRefine((v, ctx) => {
+  title: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)),
+  content: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(10000)),
+  reason: Schema.optional(Schema.String.check(Schema.isMaxLength(5000))),
+  evidence: Evidence.pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+  supersedes: Schema.optional(Schema.String.check(Schema.isUUID())),
+  ttl_days: Schema.optional(Schema.NullOr(TtlDays)),
+  confirm: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
+  // 予行演習 (#5, M05): 保存せずに衝突だけ見る
+  dry_run: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
+  tags: Schema.Array(Schema.String.check(Schema.isMaxLength(50))).check(Schema.isMaxLength(10))
+    .pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+});
+export type WriteMemoryInput = typeof WriteMemory["Type"];
+
+// 業務規則 (旧 superRefine) を decode 後に掛ける。type 別規則は typeRuleIssues に
+// 一元化したまま、supersedes/confirm 排他と合わせて { path, message }[] で返す。
+export type ValidationIssue = { path: string; message: string };
+
+export const writeRuleIssues = (v: WriteMemoryInput): ValidationIssue[] => {
+  const issues: ValidationIssue[] = [];
   for (const msg of typeRuleIssues(v)) {
     const path = msg.includes("evidence") ? "evidence" : msg.includes("reason") ? "reason" : "ttl_days";
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message: msg });
+    issues.push({ path, message: msg });
   }
   if (v.supersedes && v.confirm) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["confirm"], message: "supersedes と confirm は排他 (§5.1)" });
+    issues.push({ path: "confirm", message: "supersedes と confirm は排他 (§5.1)" });
   }
-});
-export type WriteMemoryInput = z.infer<typeof WriteMemory>;
+  return issues;
+}
 
-export const SearchMemory = z.object({
+export const SearchMemory = Schema.Struct({
   scope: Scope,
-  q: z.string().min(1).max(2000),
-  types: z.array(MemoryType).max(5).optional(),
-  trust: z.array(z.enum(["verified", "provisional", "external"])).nonempty().default(["verified", "provisional"]),
-  as_of: z.string().datetime().optional(), // ISO8601。監査再現用近似 (§5.2)
-  limit: z.number().int().min(1).max(50).default(10),
+  q: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2000)),
+  types: Schema.optional(Schema.Array(MemoryType).check(Schema.isMaxLength(5))),
+  trust: Schema.Array(Schema.Literals(["verified", "provisional", "external"])).check(Schema.isMinLength(1))
+    .pipe(Schema.withDecodingDefaultKey(Effect.succeed(["verified", "provisional"] as const))),
+  // ISO8601。監査再現用近似 (§5.2)。zod の .datetime() と同じ T/Z 形に限る
+  as_of: Schema.optional(
+    Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/u)),
+  ),
+  limit: Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: 50 }))
+    .pipe(Schema.withDecodingDefaultKey(Effect.succeed(10))),
 });
-export type SearchInput = z.infer<typeof SearchMemory>;
+export type SearchInput = typeof SearchMemory["Type"];
 
-export const ContextQuery = z.object({
+export const ContextQuery = Schema.Struct({
   scope: Scope,
-  max_items: z.number().int().min(1).max(100).default(20),
+  max_items: Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: 100 }))
+    .pipe(Schema.withDecodingDefaultKey(Effect.succeed(20))),
 });
-export type ContextInput = z.infer<typeof ContextQuery>;
+export type ContextInput = typeof ContextQuery["Type"];
 
-export const CorrectMemory = z.object({
-  title: z.string().min(1).max(200).optional(),
-  content: z.string().min(1).max(10000).optional(),
-  reason: z.string().max(5000).nullable().optional(),
-  evidence: Evidence.optional(),
-  ttl_days: TtlDays.nullable().optional(),
-  note: z.string().max(1000).optional(), // 訂正当の理由（snapshot に残る）
-}).superRefine((v, ctx) => {
-  if (v.title === undefined && v.content === undefined && v.evidence === undefined
-      && v.reason === undefined && v.ttl_days === undefined) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "訂正文が空 (§5.1: speechless correct)" });
-  }
+export const CorrectMemory = Schema.Struct({
+  title: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200))),
+  content: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(10000))),
+  reason: Schema.optional(Schema.NullOr(Schema.String.check(Schema.isMaxLength(5000)))),
+  evidence: Schema.optional(Evidence),
+  ttl_days: Schema.optional(Schema.NullOr(TtlDays)),
+  note: Schema.optional(Schema.String.check(Schema.isMaxLength(1000))), // 訂正当の理由（snapshot に残る）
 });
-export type CorrectInput = z.infer<typeof CorrectMemory>;
+export type CorrectInput = typeof CorrectMemory["Type"];
+
+// 空訂正ガード (§5.1: speechless correct)。旧 superRefine の decode 後版。
+export const correctRuleIssues = (v: CorrectInput): ValidationIssue[] => {
+  return v.title === undefined && v.content === undefined && v.evidence === undefined
+    && v.reason === undefined && v.ttl_days === undefined
+    ? [{ path: "", message: "訂正文が空 (§5.1: speechless correct)" }]
+    : [];
+}
 
 // 一覧 (#3, M05): scope/type/status で絞り込み、limit/offset でページ送り。
-export const ListQuery = z.object({
-  scope_type: z.enum(["project", "user"]).optional(),
-  scope_id: z.string().min(1).max(100).optional(),
-  type: MemoryType.optional(),
-  status: z.enum(["active", "superseded", "expired", "deleted"]).optional(),
-  limit: z.number().int().min(1).max(100).default(20),
-  offset: z.number().int().min(0).max(10000).default(0),
+export const ListQuery = Schema.Struct({
+  scope_type: Schema.optional(Schema.Literals(["project", "user"])),
+  scope_id: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(100))),
+  type: Schema.optional(MemoryType),
+  status: Schema.optional(Schema.Literals(["active", "superseded", "expired", "deleted"])),
+  limit: Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: 100 }))
+    .pipe(Schema.withDecodingDefaultKey(Effect.succeed(20))),
+  offset: Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 0, maximum: 10000 }))
+    .pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
 });
-export type ListInput = z.infer<typeof ListQuery>;
+export type ListInput = typeof ListQuery["Type"];
 
 // 履歴 (#1, M05): append-only の行を新しいイベント順 (DESC) で読む。
-export const HistoryQuery = z.object({
-  limit: z.number().int().min(1).max(200).default(50),
-  offset: z.number().int().min(0).max(10000).default(0),
+export const HistoryQuery = Schema.Struct({
+  limit: Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: 200 }))
+    .pipe(Schema.withDecodingDefaultKey(Effect.succeed(50))),
+  offset: Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 0, maximum: 10000 }))
+    .pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
 });
-export type HistoryInput = z.infer<typeof HistoryQuery>;
+export type HistoryInput = typeof HistoryQuery["Type"];
 
 // 復活 (#2, M05): 戻した理由を note として履歴に残せる (任意)。
-export const RestoreInput = z.object({
-  note: z.string().max(1000).optional(),
+export const RestoreInput = Schema.Struct({
+  note: Schema.optional(Schema.String.check(Schema.isMaxLength(1000))),
 });
-export type RestoreNoteT = z.infer<typeof RestoreInput>;
+export type RestoreNoteT = typeof RestoreInput["Type"];
+
+// zod safeParse 互換の入口。decode 失敗は SchemaError 1本 (Composite で多項を
+// 束ねる) として飛ぶので、Issue 木を { path, message }[] に並べ替える。
+const issueFormatter = SchemaIssue.makeFormatterDefault();
+
+const collectIssues = (
+  issue: SchemaIssue.Issue,
+  path: ReadonlyArray<PropertyKey>,
+  out: ValidationIssue[],
+): void => {
+  switch (issue._tag) {
+    case "Pointer": {
+      collectIssues(issue.issue, [...path, ...issue.path], out);
+      return;
+    }
+    case "Filter":
+    case "Encoding": {
+      collectIssues(issue.issue, path, out);
+      return;
+    }
+    case "Composite":
+    case "AnyOf": {
+      // AnyOf は「どの union member も当たらない」と n=0 で降ってくることが
+      // ある (d.ts Gotchas) 。その時はこれ自体の文言を葉として出す。
+      if (issue.issues.length === 0) {
+        out.push({
+          path: path.map((k) => String(k)).join("."),
+          message: issueFormatter(issue),
+        });
+        return;
+      }
+      for (const child of issue.issues) collectIssues(child, path, out);
+      return;
+    }
+    default: {
+      out.push({
+        path: path.map((k) => String(k)).join("."),
+        message: issueFormatter(issue),
+      });
+    }
+  }
+};
+
+export const parseBody = <S extends Schema.ConstraintDecoder<unknown>>(schema: S) =>
+  (input: unknown):
+    | { success: true; data: S["Type"] }
+    | { success: false; error: { issues: ValidationIssue[] } } => {
+    try {
+      // errors:"all" で多項収集 (zod safeParse parity。既定 "first" は最初の1件で切れる)
+      return { success: true, data: Schema.decodeUnknownSync(schema, { errors: "all" })(input) };
+    } catch (e) {
+      if (Schema.isSchemaError(e)) {
+        const issues: ValidationIssue[] = [];
+        collectIssues(e.issue, [], issues);
+        return { success: false, error: { issues } };
+      }
+      throw e;
+    }
+};
 
 // ===== auth (src/lib/auth.ts) =====
 
@@ -598,7 +689,7 @@ export const createMemory = async (
       embeddingModel: model,
       trust,
       supersedes: input.supersedes ?? null,
-      tags: input.tags ?? [],
+      tags: [...(input.tags ?? [])],
       expiresAt,
       createdBy,
     }).returning();
@@ -820,8 +911,8 @@ export const searchMemories = async (p: SearchInput) => {
     isNotNull(memories.embedding),
     eq(memories.scopeType, p.scope.type),
     eq(memories.scopeId, p.scope.id),
-    inArray(memories.trust, p.trust),
-    p.types && p.types.length > 0 ? inArray(memories.type, p.types) : undefined,
+    inArray(memories.trust, [...p.trust]),
+    p.types && p.types.length > 0 ? inArray(memories.type, [...p.types]) : undefined,
     p.as_of ? lte(memories.validFrom, new Date(p.as_of)) : undefined,
   ].filter(Boolean);
   // 近傍索引の窓を通す (vectorScan, M05): HNSW はフィルタ (scope/trust 等) を
@@ -956,8 +1047,10 @@ export const handleGithubIssue = async (payload: unknown): Promise<{ ok: boolean
     ttl_days: ttlDays as number | null,
     tags: labels.filter((n) => n !== "memory" && !n.startsWith("type:")),
   };
-  const parsed = WriteMemory.safeParse(input);
+  const parsed = parseBody(WriteMemory)(input);
   if (!parsed.success) return { ok: false, skipped: "invalid input: " + String(parsed.error.issues[0]?.message) };
+  const rules = writeRuleIssues(parsed.data);
+  if (rules.length > 0) return { ok: false, skipped: "invalid input: " + rules[0].message };
 
   try {
     const row = await createMemory(parsed.data, "github:" + (issue.user?.login ?? "unknown"));
@@ -1004,7 +1097,7 @@ export const handleSlack = async (raw: string) => {
     type: process.env.DEFAULT_SCOPE_TYPE ?? "project",
     id: process.env.DEFAULT_SCOPE_ID ?? "memory_api",
   };
-  const parsed = SearchMemory.safeParse({ scope, q: text, limit: 3 });
+  const parsed = parseBody(SearchMemory)({ scope, q: text, limit: 3 });
   if (!parsed.success) return { response_type: "ephemeral", text: "検索クエリが不正です" };
 
   try {
@@ -1019,7 +1112,7 @@ export const handleSlack = async (raw: string) => {
     const blocks = [
       { type: "section", text: { type: "mrkdwn", text: "*" + text + "* の記憶（" + res.results.length + "件）" } },
       ...res.results.map((r) => {
-        const url = (r.evidence as Array<{ ref?: string }> | null)?.[0]?.ref;
+        const url = (r.evidence as ReadonlyArray<{ ref?: string }> | null)?.[0]?.ref;
         const title = url ? "<" + url + "|" + r.title + ">" : r.title;
         const body = r.content.length > 280 ? r.content.slice(0, 280) + "…" : r.content;
         return {
@@ -1259,8 +1352,10 @@ app.onError((e, c) => conflictOrError(c, c.error ?? e));
 // --- 書込（§5.1: 409摩擦 / 冪等 / レート制限） ---
 app.post("/memory", requireWrite, async (c) => {
   const token = c.get("token");
-  const parsed = WriteMemory.safeParse(await c.req.json().catch(() => null));
+  const parsed = parseBody(WriteMemory)(await c.req.json().catch(() => null));
   if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
+  const rules = writeRuleIssues(parsed.data);
+  if (rules.length > 0) return problem(c, 400, "validation", rules);
   const rate = await checkAndIncr(token.name, Number(process.env.RATE_LIMIT_PER_HOUR ?? "60"));
   if (!rate.allowed) return problem(c, 429, "rate-limit", "write rate exceeded");
 
@@ -1305,7 +1400,7 @@ app.post("/memory/search", requireRead, async (c) => {
   // M05: 窓は検索・一覧・履歴の読み全口で共有する (subject: read:<token>)。
   const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
   if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
-  const parsed = SearchMemory.safeParse(await c.req.json().catch(() => null));
+  const parsed = parseBody(SearchMemory)(await c.req.json().catch(() => null));
   if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
   const result = await searchMemories(parsed.data);
   reflog(c, "search", token.name, parsed.data.scope.type, parsed.data.scope.id, parsed.data.q, result.results.length);
@@ -1317,7 +1412,7 @@ app.get("/memory", requireRead, async (c) => {
   const token = c.get("token");
   const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
   if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
-  const parsed = ListQuery.safeParse({
+  const parsed = parseBody(ListQuery)({
     scope_type: c.req.query("scope_type") || undefined,
     scope_id: c.req.query("scope_id") || undefined,
     type: c.req.query("type") || undefined,
@@ -1346,7 +1441,7 @@ app.get("/memory", requireRead, async (c) => {
 // --- 前提の要約（§5.2） ---
 app.get("/memory/context", requireRead, async (c) => {
   const token = c.get("token");
-  const parsed = ContextQuery.safeParse({
+  const parsed = parseBody(ContextQuery)({
     scope: {
       type: c.req.query("scope_type") ?? process.env.DEFAULT_SCOPE_TYPE ?? "project",
       id: c.req.query("scope_id") ?? process.env.DEFAULT_SCOPE_ID ?? "memory_api",
@@ -1374,7 +1469,7 @@ app.get("/memory/:id/history", requireRead, async (c) => {
   const token = c.get("token");
   const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
   if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
-  const parsed = HistoryQuery.safeParse({
+  const parsed = parseBody(HistoryQuery)({
     limit: Number(c.req.query("limit") ?? 50),
     offset: Number(c.req.query("offset") ?? 0),
   });
@@ -1416,8 +1511,10 @@ app.get("/memory/:id/history", requireRead, async (c) => {
 // --- 訂正（§3.2: snapshotを残す） ---
 app.patch("/memory/:id", requireWrite, async (c) => {
   const token = c.get("token");
-  const parsed = CorrectMemory.safeParse(await c.req.json().catch(() => null));
+  const parsed = parseBody(CorrectMemory)(await c.req.json().catch(() => null));
   if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
+  const crules = correctRuleIssues(parsed.data);
+  if (crules.length > 0) return problem(c, 400, "validation", crules);
   try {
     const row = await correctMemory(c.req.param("id"), parsed.data, "token:" + token.name);
     return c.json(memView(row));
@@ -1440,7 +1537,7 @@ app.delete("/memory/:id", requireAdmin, async (c) => {
 // --- 復活 (#2, M05): admin=人間が誤操作を巻き戻す ---
 app.post("/memory/:id/restore", requireAdmin, async (c) => {
   const token = c.get("token");
-  const parsed = RestoreInput.safeParse(await c.req.json().catch(() => ({})));
+  const parsed = parseBody(RestoreInput)(await c.req.json().catch(() => ({})));
   if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
   try {
     const row = await restoreMemory(c.req.param("id"), parsed.data.note ?? null, "token:" + token.name);

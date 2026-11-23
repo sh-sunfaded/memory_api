@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import "dotenv/config";
 import { readFile } from "node:fs/promises";
-import { SearchMemory, searchMemories } from "../../api/[...path]";
+import { parseBody, SearchMemory, searchMemories } from "../../api/[...path]";
 
 // golden評価 v2.2 (2026-11-23, さくらコンテスト準備):
 //   - CSV は2形式を取る。旧: q,expected_id / 新: q,scope,expected_id (scopeは"type:id")
@@ -34,7 +34,6 @@ const splitCsvLine = (line: string): string[] => {
       } else cur += ch;
     } else if (ch === '"') quoted = true;
     else if (ch === ",") { out.push(cur); cur = ""; }
-    else cur += ch;
   }
   out.push(cur);
   return out.map((s) => s.trim());
@@ -101,7 +100,7 @@ const main = async () => {
 
   for (const row of rows) {
     const scope = validScope(row.scope) ? { type: "project", id: row.scope.id.trim() } : GOLDEN_SCOPE;
-    const parsed = SearchMemory.safeParse({ scope, q: row.q, limit: 3 });
+    const parsed = parseBody(SearchMemory)({ scope, q: row.q, limit: 3 });
     if (!parsed.success) {
       console.error("invalid query: " + row.q
         + "\n  issues: " + JSON.stringify(parsed.error.issues));
