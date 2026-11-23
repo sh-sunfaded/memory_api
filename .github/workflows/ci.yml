@@ -1,0 +1,109 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: memory_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/memory_test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - id: install
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          npm install --no-audit --no-fund 2>&1 | tee install-output.txt
+
+      - id: typecheck
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          npx tsc --noEmit 2>&1 | tee typecheck-output.txt
+
+      - id: db
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          { node scripts/prepare-db.mjs && npm run db:push && node scripts/apply-indexes.mjs; } 2>&1 | tee db-output.txt
+
+      - id: tests
+        continue-on-error: true
+        run: |
+          npx vitest run --reporter=basic 2>&1 | tee vitest-output.txt
+          code=${PIPESTATUS[0]}
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: report (結果を repo にコミットして外から読めるようにする)
+        if: always()
+        run: |
+          sha=$(git rev-parse HEAD)
+          mkdir -p ci-report
+          {
+            echo "# ci report $sha"
+            echo "- run: $GITHUB_RUN_ID (attempt $GITHUB_RUN_ATTEMPT)"
+            echo "- install: ${{ steps.install.outcome }}"
+            echo "- typecheck: ${{ steps.typecheck.outcome }}"
+            echo "- db: ${{ steps.db.outcome }}"
+            echo "- tests: ${{ steps.tests.outcome }} (exit=${{ steps.tests.outputs.exit }})"
+            echo
+            echo "## install tail"
+            echo '```'
+            tail -c 2000 install-output.txt 2>/dev/null || echo "(no output)"
+            echo '```'
+            echo "## typecheck tail"
+            echo '```'
+            tail -c 8000 typecheck-output.txt 2>/dev/null || echo "(no output)"
+            echo '```'
+            echo "## db tail"
+            echo '```'
+            tail -c 2000 db-output.txt 2>/dev/null || echo "(no output)"
+            echo '```'
+            echo "## vitest tail"
+            echo '```'
+            tail -c 20000 vitest-output.txt 2>/dev/null || echo "(no output)"
+            echo '```'
+          } > "ci-report/$sha.md"
+          git config user.name "ci-reporter"
+          git config user.email "actions@users.noreply.github.com"
+          git add ci-report
+          git commit -m "ci: report for ${sha:0:7} [skip ci]" || echo "nothing to commit"
+          git push origin "HEAD:${GITHUB_REF_NAME}" || echo "report push failed (先行コミットの可能性)"
+
+      - name: verdict
+        if: always()
+        run: |
+          fail=0
+          [ "${{ steps.install.outcome }}" = "success" ] || fail=1
+          [ "${{ steps.typecheck.outcome }}" = "success" ] || fail=1
+          [ "${{ steps.db.outcome }}" = "success" ] || fail=1
+          [ "${{ steps.tests.outputs.exit }}" = "0" ] || fail=1
+          if [ "$fail" = "1" ]; then
+            echo "CI FAILED (see ci-report/)"
+            exit 1
+          fi
+          echo "CI PASSED"

@@ -18,7 +18,10 @@
     "eval:json": "tsx src/eval/golden.ts --json",
     "simdistr": "tsx src/eval/simdistr.ts",
     "probe": "tsx src/eval/probe.ts",
-    "mcp": "tsx src/mcp/export.ts"
+    "mcp": "tsx src/mcp/export.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:db": "node scripts/prepare-db.mjs && drizzle-kit push && node scripts/apply-indexes.mjs"
   },
   "dependencies": {
     "drizzle-orm": "^0.38.3",
@@ -33,6 +36,7 @@
     "drizzle-kit": "^0.30.1",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
-    "zod-to-json-schema": "^3.24.0"
+    "zod-to-json-schema": "^3.24.0",
+    "vitest": "^3.2.0"
   }
 }
