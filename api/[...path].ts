@@ -482,6 +482,18 @@ export async function createMemory(
   createdBy: string,
   trust: "verified" | "provisional" | "external" = "provisional",
 ): Promise<MemoryRow> {
+  // N-5, 2026-11-23: 明示id指定の重複は類似ガードより先に返す。
+  // 同一内容の再送は先に similar-actives に当たって表向きの種が変わるため、
+  // id指定のある再送は id の衝突として告知する。埋め込み前に検査すれば
+  // 無駄な embedding 呼び出しも省ける。tx 内にも並走背後の窓を残す。
+  if (input.id) {
+    const [dup] = await db.select({ id: memories.id }).from(memories)
+      .where(eq(memories.id, input.id)).limit(1);
+    if (dup) {
+      throw new ConflictError("duplicate-id", [], "指定された id は既に存在する");
+    }
+  }
+
   const { embedding, model } = await embed(input.title + "\n" + input.content);
 
   if (!input.confirm && !input.supersedes) {
@@ -496,8 +508,8 @@ export async function createMemory(
     : null;
 
   return db.transaction(async (tx) => {
-    // N-5, 2026-11-23: 明示id指定の重複を本体と同じ409で返す。
-    // これまではinsertの一意制約違反が素の500になっていた。
+    // N-5, 2026-11-23: 並走で前段検査を抜けた場合の背後の窓。ここでも
+    // 一意制約違反 (23505) が素の500にならないように検査して 409 を返す。
     if (input.id) {
       const [dup] = await tx.select({ id: memories.id }).from(memories)
         .where(eq(memories.id, input.id)).limit(1);
