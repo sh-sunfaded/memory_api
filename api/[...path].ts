@@ -26,7 +26,7 @@
 //   routes ← src/api/app.ts / handler ← src/entry.ts
 
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { and, eq, gte, inArray, isNotNull, lt, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, lt, lte, sql } from "drizzle-orm";
 import {
   customType, index, integer, jsonb, pgEnum, pgTable, primaryKey, text, timestamp, uuid,
 } from "drizzle-orm/pg-core";
@@ -239,6 +239,7 @@ export const WriteMemory = z.object({
   supersedes: z.string().uuid().optional(),
   ttl_days: TtlDays.nullable().optional(),
   confirm: z.boolean().default(false),
+  dry_run: z.boolean().default(false), // 予行演習 (#5, M05): 保存せずに衝突だけ見る
   tags: z.array(z.string().max(50)).max(10).default([]),
 }).superRefine((v, ctx) => {
   for (const msg of typeRuleIssues(v)) {
@@ -281,6 +282,30 @@ export const CorrectMemory = z.object({
   }
 });
 export type CorrectInput = z.infer<typeof CorrectMemory>;
+
+// 一覧 (#3, M05): scope/type/status で絞り込み、limit/offset でページ送り。
+export const ListQuery = z.object({
+  scope_type: z.enum(["project", "user"]).optional(),
+  scope_id: z.string().min(1).max(100).optional(),
+  type: MemoryType.optional(),
+  status: z.enum(["active", "superseded", "expired", "deleted"]).optional(),
+  limit: z.number().int().min(1).max(100).default(20),
+  offset: z.number().int().min(0).max(10000).default(0),
+});
+export type ListInput = z.infer<typeof ListQuery>;
+
+// 履歴 (#1, M05): append-only の行を新しいイベント順 (DESC) で読む。
+export const HistoryQuery = z.object({
+  limit: z.number().int().min(1).max(200).default(50),
+  offset: z.number().int().min(0).max(10000).default(0),
+});
+export type HistoryInput = z.infer<typeof HistoryQuery>;
+
+// 復活 (#2, M05): 戻した理由を note として履歴に残せる (任意)。
+export const RestoreInput = z.object({
+  note: z.string().max(1000).optional(),
+});
+export type RestoreNoteT = z.infer<typeof RestoreInput>;
 
 // ===== auth (src/lib/auth.ts) =====
 
@@ -422,6 +447,8 @@ export const EVENT_SOURCES: Record<string, readonly MemoryStatusT[]> = {
   expire:    ["active"],
   // 削除は人間 (admin) の最終手段。生きていた証拠 (snapshot) を残して冥送。
   delete:    ["active", "superseded", "expired"],
+  // 復活 (#2, M05): 誤った削除・置換・期限切れを人間 (admin) が巻き戻す。
+  restore:   ["superseded", "expired", "deleted"],
 };
 
 export function assertEvent(current: MemoryStatusT, event: string): void {
@@ -672,6 +699,99 @@ export async function deleteMemory(id: string, changedBy: string): Promise<Memor
       .where(eq(memories.id, id)).returning();
     return row;
   });
+}
+
+// --- 復活 (#2, M05): deleted/superseded/expired から active へ戻す。admin専用。 ---
+// 置換の後継 (supersedes=このid で active な行) が残っている間は戻さない:
+// 二重activeは「どちらが正か」を機械的に決められないので、人間に後始末を委ねる。
+// todo は TTL 必須 (§5.1) なので、戻すなら bot と同じ既定の14日で作り直す。
+// それ以外の型は TTL を外して恒久的な active に戻す。
+export async function restoreMemory(
+  id: string,
+  note: string | null,
+  changedBy: string,
+): Promise<MemoryRow> {
+  return db.transaction(async (tx) => {
+    const [old] = await tx.select().from(memories)
+      .where(eq(memories.id, id)).limit(1).for("update");
+    if (!old) throw new ConflictError("target-missing", [], "対象が無い");
+    assertEvent(old.status, "restore");
+    const [sup] = await tx.select({ id: memories.id, title: memories.title })
+      .from(memories)
+      .where(and(eq(memories.supersedes, id), eq(memories.status, "active")))
+      .limit(1);
+    if (sup) {
+      throw new ConflictError("superseder-active", [sup],
+        "置換後継がまだ active。先に後継を delete するか別の道を整えること");
+    }
+    const rev = await nextRevision(tx, old.id, old.revision);
+    await tx.insert(memoryRevisions).values({
+      memoryId: old.id, revision: rev, snapshot: snapshot(old),
+      event: "restore", changedBy, changedAt: new Date(), note,
+    });
+    const [row] = await tx.update(memories)
+      .set({
+        status: "active",
+        expiresAt: old.type === "todo" ? new Date(Date.now() + 14 * 86400_000) : null,
+        revision: rev,
+        updatedAt: new Date(),
+      })
+      .where(eq(memories.id, id)).returning();
+    return row;
+  });
+}
+
+// --- 予行演習 (#5, M05): 保存せずに書込検査だけ通す。 ---
+// createMemory と同じ順で id衝突 → 埋め込み → 近傍 → supersedes対象を見る。
+// ConflictError は 409 にせず結果の一部として返す (当たるか否かを問う口なので)。
+export interface DryRunResult {
+  would_conflict: boolean;
+  subtype: string | null;
+  candidates: unknown[];
+  conflict_message: string | null;
+  est_tokens: number;
+}
+
+export async function dryRunWrite(input: WriteMemoryInput): Promise<DryRunResult> {
+  const base: DryRunResult = {
+    would_conflict: false,
+    subtype: null,
+    candidates: [],
+    conflict_message: null,
+    est_tokens: Math.ceil((input.title.length + input.content.length) / 2.2),
+  };
+  try {
+    if (input.id) {
+      const [dup] = await db.select({ id: memories.id }).from(memories)
+        .where(eq(memories.id, input.id)).limit(1);
+      if (dup) throw new ConflictError("duplicate-id", [], "指定された id は既に存在する");
+    }
+    const { embedding } = await embed(input.title + "\n" + input.content);
+    if (!input.confirm && !input.supersedes) {
+      const candidates = await similarActives(input.scope, embedding, simThreshold());
+      if (candidates.length > 0) throw new ConflictError("similar-actives", candidates);
+    }
+    if (input.supersedes) {
+      const [target] = await db.select({ id: memories.id }).from(memories)
+        .where(and(eq(memories.id, input.supersedes), eq(memories.status, "active")))
+        .limit(1);
+      if (!target) {
+        throw new ConflictError("supersedes-target-not-active", [], "supersedes 対象が active でない");
+      }
+    }
+  } catch (e) {
+    if (e instanceof ConflictError) {
+      return {
+        ...base,
+        would_conflict: true,
+        subtype: e.subtype,
+        candidates: e.candidates,
+        conflict_message: String(e.message),
+      };
+    }
+    throw e; // 埋め込み失敗などは 500 経路に任せる
+  }
+  return base;
 }
 
 // --- 検索: semantic 近傍（§5.2） ---
@@ -973,6 +1093,52 @@ function problem(c: any, status: number, type: string, detail?: unknown) {
   }, status);
 }
 
+// 409 の導線 (#4, M05): AI が次の一手に迷わないよう具体的な行動例を添える。
+// 409 は差し戻して終わりではなく、再提出の道を示すための応答にする。
+function nextActionsFor(subtype: string, candidates: unknown[]): Array<Record<string, unknown>> {
+  const ids = (candidates as Array<{ id?: string }>)
+    .map((x) => x?.id)
+    .filter((x): x is string => typeof x === "string");
+  switch (subtype) {
+    case "similar-actives": {
+      const actions: Array<Record<string, unknown>> = ids.map((id) => ({
+        action: "supersede",
+        description: "この記憶の後継として置き換える",
+        request: { method: "POST", path: "/memory", supersedes: id },
+      }));
+      actions.push({
+        action: "confirm",
+        description: "重複を承知の上で強制書込する",
+        request: { method: "POST", path: "/memory", confirm: true },
+      });
+      actions.push({ action: "reword", description: "内容を変えて新規として再送する" });
+      return actions;
+    }
+    case "duplicate-id":
+      return [
+        { action: "use-existing", description: "既存の記憶を PATCH で訂正する", request: { method: "PATCH", path: "/memory/<id>" } },
+        { action: "new-id", description: "id を省略して新規作成する", request: { method: "POST", path: "/memory" } },
+      ];
+    case "target-not-active":
+    case "invalid-transition":
+      return [
+        { action: "inspect", description: "対象の現状と履歴を確認する", request: { method: "GET", path: "/memory/<id>/history" } },
+      ];
+    case "superseder-active":
+      return [
+        { action: "inspect", description: "後継の履歴を確認する", request: { method: "GET", path: "/memory/<id>/history" } },
+        { action: "delete-superseder", description: "後継を admin で delete してから restore をやり直す" },
+      ];
+    case "supersedes-target-not-active":
+      return [
+        { action: "inspect", description: "置換対象を確認する", request: { method: "GET", path: "/memory/<id>/history" } },
+        { action: "reword", description: "supersedes を外して新規として出す", request: { method: "POST", path: "/memory" } },
+      ];
+    default:
+      return [];
+  }
+}
+
 function conflictOrError(c: any, e: unknown) {
   if (e instanceof ConflictError) {
     return c.json({
@@ -982,6 +1148,7 @@ function conflictOrError(c: any, e: unknown) {
       detail: "近い記憶が既に存在する。supersedes か confirm を使うか、内容を変えて再提出せよ (§5.1)",
       subtype: e.subtype,
       candidates: e.candidates,
+      next_actions: nextActionsFor(e.subtype, e.candidates),
     }, 409);
   }
   if (e instanceof ApiError) return problem(c, e.status, e.type, String(e.message));
@@ -1002,7 +1169,32 @@ function reflog(c: any, kind: string, subject: string, scopeType: string, scopeI
 // --- 基礎 ---
 app.get("/healthz", async (c) => {
   await db.execute(sql`SELECT 1`);
-  return c.json({ status: "ok" });
+  // #6 (M05): deploy直後の一発診断。DB中身とenvの整合まで返す。
+  const statusRows = await db.execute(
+    sql`SELECT status, COUNT(*)::int AS n FROM memories GROUP BY status ORDER BY status`);
+  const modelRows = await db.execute(
+    sql`SELECT DISTINCT embedding_model FROM memories WHERE embedding_model IS NOT NULL`);
+  const idxRows = await db.execute(
+    sql`SELECT indexname FROM pg_indexes WHERE tablename = 'memories' ORDER BY indexname`);
+  const envModel = process.env.EMBEDDING_MODEL ?? null;
+  const dbModels = (modelRows as unknown as Array<{ embedding_model: string }>)
+    .map((r) => r.embedding_model);
+  const counts: Record<string, number> = {};
+  for (const r of statusRows as unknown as Array<{ status: string; n: number }>) {
+    counts[r.status] = Number(r.n);
+  }
+  return c.json({
+    status: "ok",
+    db: "ok",
+    memories: counts,
+    embedding: {
+      env_model: envModel,
+      models_in_db: dbModels,
+      // DBに残る埋め込みが全て現行envのモデルと一致しているか (混在の検知)
+      consistent: envModel != null && dbModels.every((m) => m === envModel),
+    },
+    indexes: (idxRows as unknown as Array<{ indexname: string }>).map((r) => r.indexname),
+  });
 });
 
 // --- 診断: env変数の「有無」だけ返す(値は返さない)。検収が済んだら削る ---
@@ -1013,16 +1205,34 @@ app.onError((e, c) => conflictOrError(c, c.error ?? e));
 // --- 書込（§5.1: 409摩擦 / 冪等 / レート制限） ---
 app.post("/memory", requireWrite, async (c) => {
   const token = c.get("token");
+  const parsed = WriteMemory.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
+  const rate = await checkAndIncr(token.name, Number(process.env.RATE_LIMIT_PER_HOUR ?? "60"));
+  if (!rate.allowed) return problem(c, 429, "rate-limit", "write rate exceeded");
+
+  // 予行演習 (#5, M05): 保存せずに書込検査だけ通し、結果は 200 で返す。
+  // 「409になるか」を聞く口なので、当たりも外れも結果のうち (409にはしない)。
+  // 埋め込みを呼ぶので書込の窓は消費する。冪等キャッシュには載せない。
+  if (parsed.data.dry_run) {
+    try {
+      const dr = await dryRunWrite(parsed.data);
+      reflog(c, "dry_run", token.name, parsed.data.scope.type, parsed.data.scope.id, parsed.data.title, 0);
+      return c.json({
+        dry_run: true,
+        ...dr,
+        next_actions: dr.would_conflict ? nextActionsFor(dr.subtype ?? "", dr.candidates) : [],
+      });
+    } catch (e) {
+      return conflictOrError(c, e);
+    }
+  }
+
   const idem = c.req.header("idempotency-key");
   if (idem) {
     const [cached] = await db.select().from(idempotencyKeys)
       .where(eq(idempotencyKeys.key, idem)).limit(1);
     if (cached) return c.json(cached.response, 201);
   }
-  const parsed = WriteMemory.safeParse(await c.req.json().catch(() => null));
-  if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
-  const rate = await checkAndIncr(token.name, Number(process.env.RATE_LIMIT_PER_HOUR ?? "60"));
-  if (!rate.allowed) return problem(c, 429, "rate-limit", "write rate exceeded");
 
   try {
     const row = await createMemory(parsed.data, "token:" + token.name);
@@ -1037,14 +1247,46 @@ app.post("/memory", requireWrite, async (c) => {
 // --- 検索（§5.2） ---
 app.post("/memory/search", requireRead, async (c) => {
   const token = c.get("token");
-  // N-2, 2026-11-23: 読み取りにも専用の窓。書込 (RATE_LIMIT_PER_HOUR) とは別枠。
-  const readRate = await checkAndIncr("search:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  // N-2 (M04): 読み取りの窓。書込 (RATE_LIMIT_PER_HOUR) とは別枠。
+  // M05: 窓は検索・一覧・履歴の読み全口で共有する (subject: read:<token>)。
+  const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
   if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
   const parsed = SearchMemory.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
   const result = await searchMemories(parsed.data);
   reflog(c, "search", token.name, parsed.data.scope.type, parsed.data.scope.id, parsed.data.q, result.results.length);
   return c.json(result);
+});
+
+// --- 一覧 (#3, M05): scope/type/status 絞り込み + ページ送り ---
+app.get("/memory", requireRead, async (c) => {
+  const token = c.get("token");
+  const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
+  const parsed = ListQuery.safeParse({
+    scope_type: c.req.query("scope_type") || undefined,
+    scope_id: c.req.query("scope_id") || undefined,
+    type: c.req.query("type") || undefined,
+    status: c.req.query("status") || undefined,
+    limit: Number(c.req.query("limit") ?? 20),
+    offset: Number(c.req.query("offset") ?? 0),
+  });
+  if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
+  const q = parsed.data;
+  const conds = [
+    q.scope_type ? eq(memories.scopeType, q.scope_type) : undefined,
+    q.scope_id ? eq(memories.scopeId, q.scope_id) : undefined,
+    q.type ? eq(memories.type, q.type) : undefined,
+    q.status ? eq(memories.status, q.status) : undefined,
+  ].filter(Boolean);
+  const rows = await db.select().from(memories)
+    .where(and(...conds))
+    .orderBy(desc(memories.updatedAt), desc(memories.createdAt))
+    .limit(q.limit).offset(q.offset);
+  const [counted] = await db.select({ n: sql<number>`count(*)::int` })
+    .from(memories).where(and(...conds));
+  reflog(c, "list", token.name, q.scope_type ?? "", q.scope_id ?? "", null, rows.length);
+  return c.json({ items: rows.map(memView), total: Number(counted.n), limit: q.limit, offset: q.offset });
 });
 
 // --- 前提の要約（§5.2） ---
@@ -1071,6 +1313,52 @@ app.get("/memory/:id", requireRead, async (c) => {
   return c.json(memView(row));
 });
 
+// --- 履歴 (#1, M05): append-only の行を新しいイベント順で読む ---
+// 注: create は仮想イベント 1 (M02採番設計) なので、変化を受けていない
+// 新規記憶の履歴は 0 行から始まる。snapshot は「そのイベントの直前の姿」。
+app.get("/memory/:id/history", requireRead, async (c) => {
+  const token = c.get("token");
+  const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
+  const parsed = HistoryQuery.safeParse({
+    limit: Number(c.req.query("limit") ?? 50),
+    offset: Number(c.req.query("offset") ?? 0),
+  });
+  if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
+  const id = c.req.param("id");
+  const [row] = await db.select().from(memories).where(eq(memories.id, id)).limit(1);
+  if (!row) return problem(c, 404, "not-found");
+  const revs = await db.select().from(memoryRevisions)
+    .where(eq(memoryRevisions.memoryId, id))
+    .orderBy(desc(memoryRevisions.revision))
+    .limit(parsed.data.limit).offset(parsed.data.offset);
+  const [counted] = await db.select({ n: sql<number>`count(*)::int` })
+    .from(memoryRevisions).where(eq(memoryRevisions.memoryId, id));
+  reflog(c, "history", token.name, row.scopeType, row.scopeId, null, revs.length);
+  return c.json({
+    id: row.id,
+    title: row.title,
+    status: row.status,
+    revision: row.revision,
+    total: Number(counted.n),
+    limit: parsed.data.limit,
+    offset: parsed.data.offset,
+    revisions: revs.map((r) => {
+      // snapshot から埋め込み (1536次元) だけは応答に乗せない
+      const snap = { ...(r.snapshot as Record<string, unknown>) };
+      delete snap.embedding;
+      return {
+        revision: r.revision,
+        event: r.event,
+        changed_by: r.changedBy,
+        changed_at: r.changedAt.toISOString(),
+        note: r.note,
+        snapshot: snap,
+      };
+    }),
+  });
+});
+
 // --- 訂正（§3.2: snapshotを残す） ---
 app.patch("/memory/:id", requireWrite, async (c) => {
   const token = c.get("token");
@@ -1090,6 +1378,19 @@ app.delete("/memory/:id", requireAdmin, async (c) => {
   try {
     await deleteMemory(c.req.param("id"), "token:" + token.name);
     return c.body(null, 204);
+  } catch (e) {
+    return conflictOrError(c, e);
+  }
+});
+
+// --- 復活 (#2, M05): admin=人間が誤操作を巻き戻す ---
+app.post("/memory/:id/restore", requireAdmin, async (c) => {
+  const token = c.get("token");
+  const parsed = RestoreInput.safeParse(await c.req.json().catch(() => ({})));
+  if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
+  try {
+    const row = await restoreMemory(c.req.param("id"), parsed.data.note ?? null, "token:" + token.name);
+    return c.json(memView(row));
   } catch (e) {
     return conflictOrError(c, e);
   }
@@ -1215,18 +1516,3 @@ export default async function handler(req: any, res: any): Promise<Response | vo
   let request: Request;
   if (body !== undefined) {
     // @ts-ignore duplex は undici のオプション
-    request = new Request(target, { method, headers, body, duplex: "half" });
-  } else {
-    request = new Request(target, { method, headers });
-  }
-
-  const response = await handleWeb(request);
-  res.statusCode = response.status;
-  response.headers.forEach((v, k) => {
-    if (k.toLowerCase() === "content-encoding") return;
-    res.setHeader(k, v);
-  });
-  res.end(Buffer.from(await response.arrayBuffer()));
-}
-
-export const config = { runtime: "nodejs" };
