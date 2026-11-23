@@ -7,3 +7,5 @@ drizzle/meta/
 *.log
 mcp/tools.json
 .idea/
+report/
+data/dump*.json
