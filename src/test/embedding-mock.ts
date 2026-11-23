@@ -12,7 +12,7 @@ import { createServer, type Server } from "node:http";
 
 const DIM = 1536;
 
-export function mockEmbedding(text: string): number[] {
+export const mockEmbedding =(text: string): number[] => {
   const out: number[] = [];
   let seed = createHash("sha256").update(text).digest();
   while (out.length < DIM) {
@@ -27,7 +27,7 @@ export function mockEmbedding(text: string): number[] {
   return out.map((v) => v / norm);
 }
 
-export async function startMockEmbeddings(): Promise<{ url: string; close(): Promise<void> }> {
+export const startMockEmbeddings = async(): Promise<{ url: string; close(): Promise<void> }> => {
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));

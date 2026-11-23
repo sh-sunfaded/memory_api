@@ -22,7 +22,7 @@
 
 const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta";
 
-async function toGemini1536(key: string, model: string, text: string): Promise<number[]> {
+const toGemini1536 = async(key: string, model: string, text: string): Promise<number[]> => {
   const r = await fetch(`${GEMINI_BASE}/models/${model}:embedContent`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-goog-api-key": key },
@@ -43,7 +43,7 @@ async function toGemini1536(key: string, model: string, text: string): Promise<n
   return out;
 }
 
-export default async function handler(req: any, res: any) {
+export default async (req: any, res: any) => {
   // 契约双保险 (2026-11 本番实测: legacy (req, res) 已到达)
   const isWeb = typeof req?.arrayBuffer === "function" && typeof res?.end !== "function";
   const respond = (status: number, body: unknown) => {

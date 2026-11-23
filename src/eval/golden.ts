@@ -18,10 +18,10 @@ const GATE_TOP1 = 0.7;
 const GATE_TOP3 = 0.9;
 const GOLDEN_SCOPE = { type: "project", id: "memory_api" } as const;
 
-interface GoldenRow { q: string; scope: { type: string; id: string }; expected: string }
+type GoldenRow = { q: string; scope: { type: string; id: string }; expected: string }
 
 // 引用符を含む最小CSV行パーサ(golden.csvの""対応)
-function splitCsvLine(line: string): string[] {
+const splitCsvLine =(line: string): string[] => {
   const out: string[] = [];
   let cur = "";
   let quoted = false;
@@ -40,13 +40,13 @@ function splitCsvLine(line: string): string[] {
   return out.map((s) => s.trim());
 }
 
-function parseScope(s: string): { type: string; id: string } | null {
+const parseScope =(s: string): { type: string; id: string } | null => {
   // "project:rinka" 形式。不一致なら null (= GOLDEN_SCOPE にfallback)
   const m = s.match(/^(project|user):([^\s:]+)$/);
   return m ? { type: m[1], id: m[2] } : null;
 }
 
-async function loadGolden(): Promise<GoldenRow[]> {
+const loadGolden = async(): Promise<GoldenRow[]> => {
   const raw = await readFile(new URL("../../data/golden.csv", import.meta.url), "utf8");
   const lines = raw.split(/\r?\n/).map((s) => s.trim()).filter((s) => s !== "");
   if (lines.length === 0) throw new Error("golden.csv が空");
@@ -69,17 +69,17 @@ async function loadGolden(): Promise<GoldenRow[]> {
   return rows;
 }
 
-function percentile(sorted: number[], p: number): number {
+const percentile =(sorted: number[], p: number): number => {
   if (sorted.length === 0) return 0;
   const idx = Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1);
   return sorted[Math.max(0, idx)];
 }
 
-function validScope(s: { type: string; id: string }): boolean {
+const validScope =(s: { type: string; id: string }): boolean => {
   return s.type.trim() === "project" && s.id.trim() !== "";
 }
 
-async function main() {
+const main = async() => {
   const asJson = process.argv.includes("--json");
 
   // Secretプレースホルダーの事前検出(vercel env pull は Secret 値を埋めない)

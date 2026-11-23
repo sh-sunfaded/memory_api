@@ -14,7 +14,7 @@ afterAll(async () => {
 // 全てのイベントが履歴に行を1本だけ足し、本体は採番に合わせる。
 // createが仮想イベント1なので、新規記憶では常に
 //   本体revision = 履歴行数 + 1、行番号は連番 (2, 3, ...)
-async function assertRevisionInvariant(id: string) {
+const assertRevisionInvariant = async(id: string) => {
   const rows = await db.select().from(memoryRevisions)
     .where(eq(memoryRevisions.memoryId, id));
   const [m] = await db.select().from(memories).where(eq(memories.id, id)).limit(1);

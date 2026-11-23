@@ -46,7 +46,7 @@ export const vector1536 = customType<{ data: number[]; driverData: string }>({
   fromDriver(value: string): number[] { return JSON.parse(value); },
 });
 
-export interface EvidenceItem { kind: string; ref: string; quote?: string }
+export type EvidenceItem = { kind: string; ref: string; quote?: string }
 
 export const memoryType = pgEnum("memory_type", ["decision", "fact", "constraint", "preference", "todo"]);
 export const memoryStatus = pgEnum("memory_status", ["active", "superseded", "expired", "deleted"]);
@@ -136,7 +136,7 @@ const schema = { memories, memoryRevisions, apiTokens, idempotencyKeys, ratelimi
 // 遅延初期化: serverless では module scope での pool 生成は事故る
 // (env が無い時に function 全体が FUNCTION_INVOCATION_FAILED で死ぬ)。
 // 初アクセス時に作る。環境変数が無い時はそのリクエストだけが死ぬ。
-function makeDb() {
+const makeDb =() => {
   const url = process.env.DATABASE_URL;
   if (!url) {
     throw new Error("DATABASE_URL is not set (Neon の POOLED 接続文字列を使うこと)");
@@ -204,7 +204,7 @@ const TtlDays = z.number().int().min(1).max(3650);
 // type別の業務規則 (§5.1)。WriteMemoryのsuperRefineとcorrectMemoryの再適用
 // (M03 2026-11-23) が同じ規則を見るための一元化点。PATCHで本体の姿を
 // 破損させないための鍵。戻り値は違反メッセージの配列 (空なら健全)。
-export function typeRuleIssues(v: {
+export const typeRuleIssues =(v: => {
   type: string;
   ttl_days?: number | null | undefined;
   reason?: string | null | undefined;
@@ -311,14 +311,14 @@ export type RestoreNoteT = z.infer<typeof RestoreInput>;
 
 export type Env = { Variables: { token: ApiTokenRow } };
 
-export function hashToken(secret: string): string {
+export const hashToken =(secret: string): string => {
   return createHash("sha256").update(secret).digest("hex");
 }
 
 const RANK = { read: 1, write: 2, admin: 3 } as const;
 export type RoleT = keyof typeof RANK;
 
-async function authByHeader(c: Context<Env>): Promise<ApiTokenRow | null> {
+const authByHeader = async(c: Context<Env>): Promise<ApiTokenRow | null> => {
   const h = c.req.header("authorization") ?? "";
   const secret = h.startsWith("Bearer ") ? h.slice(7).trim() : "";
   if (!secret) return null;
@@ -327,7 +327,7 @@ async function authByHeader(c: Context<Env>): Promise<ApiTokenRow | null> {
   return row ?? null;
 }
 
-export function requireRole(min: RoleT) {
+export const requireRole =(min: RoleT) => {
   return createMiddleware<Env>(async (c, next) => {
     const row = await authByHeader(c);
     if (!row || RANK[row.role] < RANK[min]) {
@@ -344,7 +344,7 @@ export const requireAdmin = requireRole("admin");
 // ===== ratelimit (src/lib/ratelimit.ts) =====
 
 // 固定1時間窓。serverless なので回数はDBに置く（§12.5）
-export async function checkAndIncr(subject: string, limitPerHour: number) {
+export const checkAndIncr = async(subject: string, limitPerHour: number) => {
   const windowStart = new Date(Math.floor(Date.now() / 3600000) * 3600000);
   const [row] = await db.select().from(ratelimits)
     .where(and(eq(ratelimits.subject, subject), eq(ratelimits.windowStart, windowStart)))
@@ -364,9 +364,9 @@ export async function checkAndIncr(subject: string, limitPerHour: number) {
 // ===== embedding (src/lib/embedding.ts) =====
 
 // 埋め込みはOpenAI互換 /embeddings への fetch のみ。モデル名はenvで固定（混在禁止, 仕様書 §3.5）
-export interface EmbeddingResult { embedding: number[]; model: string }
+export type EmbeddingResult = { embedding: number[]; model: string }
 
-export async function embed(text: string): Promise<EmbeddingResult> {
+export const embed = async(text: string): Promise<EmbeddingResult> => {
   const base = process.env.EMBEDDING_BASE_URL;
   const key = process.env.EMBEDDING_API_KEY;
   const model = process.env.EMBEDDING_MODEL;
@@ -391,7 +391,7 @@ export async function embed(text: string): Promise<EmbeddingResult> {
 
 // ===== guard (src/lib/guard.ts) =====
 
-export interface SimilarCandidate {
+export type SimilarCandidate = {
   id: string;
   type: string;
   title: string;
@@ -406,7 +406,7 @@ export interface SimilarCandidate {
 // フィルタを通過する行が揃うまで探索を継続するので、ここを全近傍参照の
 // 前段に置く。未対応バージョンでは設定を諦めて従来の近似に戻す。
 // SET LOCAL なので効果は tx 内に閉じ、接続プールに設定は残さない。
-async function vectorScan<T>(fn: (tx: TxT) => Promise<T>): Promise<T> {
+const vectorScan = async <T>(fn: (tx: TxT) => Promise<T>): Promise<T> => {
   return db.transaction(async (tx) => {
     try {
       await tx.execute(sql`SET LOCAL hnsw.iterative_scan = strict_order`);
@@ -417,13 +417,13 @@ async function vectorScan<T>(fn: (tx: TxT) => Promise<T>): Promise<T> {
 
 // 書込直前の近傍検査（§5.1: 類似0.85超は409差し戻し）。
 // excludeId は訂正時の自分自身の除外に使う (M03)。
-export async function similarActives(
+export const similarActives = async(
   scope: { type: string; id: string },
   vec: number[],
   threshold: number,
   k = 5,
   excludeId?: string,
-): Promise<SimilarCandidate[]> {
+): Promise<SimilarCandidate[]> => {
   const vecJson = JSON.stringify(vec);
   const excludeSql = excludeId ? sql` AND id <> ${excludeId}::uuid` : sql``;
   const rows = await vectorScan((tx) => tx.execute(sql`
@@ -442,11 +442,11 @@ export async function similarActives(
 
 // ===== memories (src/lib/memories.ts) =====
 
-export function simThreshold(): number {
+export const simThreshold =(): number => {
   return Number(process.env.SIM_THRESHOLD ?? "0.85");
 }
 
-function snapshot(row: MemoryRow): object {
+const snapshot =(row: MemoryRow): object => {
   return JSON.parse(JSON.stringify(row)) as object;
 }
 
@@ -467,7 +467,7 @@ export const EVENT_SOURCES: Record<string, readonly MemoryStatusT[]> = {
   restore:   ["superseded", "expired", "deleted"],
 };
 
-export function assertEvent(current: MemoryStatusT, event: string): void {
+export const assertEvent =(current: MemoryStatusT, event: string): void => {
   const ok = EVENT_SOURCES[event];
   if (!ok) throw new Error("unknown event: " + event);
   if (!ok.includes(current)) {
@@ -488,7 +488,7 @@ type TxT = Parameters<Parameters<DbT["transaction"]>[0]>[0];
 // (2026-11-23 バグ1)。これでどの経路でも衝突しない連番になる。
 // 本体は常に採番結果に合わせる。createが仮想イベント1なので、
 // 新規記憶では「本体revision = 履歴行数 + 1」が以後ずっと成り立つ。
-async function nextRevision(tx: TxT, id: string, currentRevision: number): Promise<number> {
+const nextRevision = async(tx: TxT, id: string, currentRevision: number): Promise<number> => {
   const res = await tx.execute(sql`
     SELECT COALESCE(MAX(revision), 0) AS maxrev
     FROM memory_revisions WHERE memory_id = ${id}`);
@@ -497,7 +497,7 @@ async function nextRevision(tx: TxT, id: string, currentRevision: number): Promi
 }
 
 // API応答の姿（embedding は出さない, §5.1）
-export function memView(row: MemoryRow) {
+export const memView =(row: MemoryRow) => {
   return {
     id: row.id,
     type: row.type,
@@ -520,11 +520,11 @@ export function memView(row: MemoryRow) {
 }
 
 // --- 書込: 埋め込み → 近傍検査 → tx で supersede+insert（§5.1/§12.4） ---
-export async function createMemory(
+export const createMemory = async(
   input: WriteMemoryInput,
   createdBy: string,
   trust: "verified" | "provisional" | "external" = "provisional",
-): Promise<MemoryRow> {
+): Promise<MemoryRow> => {
   // N-5, 2026-11-23: 明示id指定の重複は類似ガードより先に返す。
   // 同一内容の再送は先に similar-actives に当たって表向きの種が変わるため、
   // id指定のある再送は id の衝突として告知する。埋め込み前に検査すれば
@@ -610,11 +610,11 @@ export async function createMemory(
 // 旧実装は (a) 類似ガードを素通り、(b) titleだけの変更で再埋め込みしない、
 // (c) 制約にTTLを付けられる、(d) 決定からevidence/reasonを抜ける、の4点が
 // PATCH経由で破れる道だった。以後マージ後の姿が全規則を通ってから書く。
-export async function correctMemory(
+export const correctMemory = async(
   id: string,
   patch: CorrectInput,
   changedBy: string,
-): Promise<MemoryRow> {
+): Promise<MemoryRow> => {
   // まず現状を読んでマージ後の姿を確定する (ガードはtx外で先に済ませる)
   const [old] = await db.select().from(memories)
     .where(and(eq(memories.id, id), eq(memories.status, "active"))).limit(1);
@@ -693,7 +693,7 @@ export async function correctMemory(
 }
 
 // --- 削除: 論理削除 + snapshot（§3.2）。生きた証拠はどの状態からでも冥送する ---
-export async function deleteMemory(id: string, changedBy: string): Promise<MemoryRow> {
+export const deleteMemory = async(id: string, changedBy: string): Promise<MemoryRow> => {
   return db.transaction(async (tx) => {
     const [old] = await tx.select().from(memories)
       .where(eq(memories.id, id)).limit(1)
@@ -722,11 +722,11 @@ export async function deleteMemory(id: string, changedBy: string): Promise<Memor
 // 二重activeは「どちらが正か」を機械的に決められないので、人間に後始末を委ねる。
 // todo は TTL 必須 (§5.1) なので、戻すなら bot と同じ既定の14日で作り直す。
 // それ以外の型は TTL を外して恒久的な active に戻す。
-export async function restoreMemory(
+export const restoreMemory = async(
   id: string,
   note: string | null,
   changedBy: string,
-): Promise<MemoryRow> {
+): Promise<MemoryRow> => {
   return db.transaction(async (tx) => {
     const [old] = await tx.select().from(memories)
       .where(eq(memories.id, id)).limit(1).for("update");
@@ -760,7 +760,7 @@ export async function restoreMemory(
 // --- 予行演習 (#5, M05): 保存せずに書込検査だけ通す。 ---
 // createMemory と同じ順で id衝突 → 埋め込み → 近傍 → supersedes対象を見る。
 // ConflictError は 409 にせず結果の一部として返す (当たるか否かを問う口なので)。
-export interface DryRunResult {
+export type DryRunResult = {
   would_conflict: boolean;
   subtype: string | null;
   candidates: unknown[];
@@ -768,7 +768,7 @@ export interface DryRunResult {
   est_tokens: number;
 }
 
-export async function dryRunWrite(input: WriteMemoryInput): Promise<DryRunResult> {
+export const dryRunWrite = async(input: WriteMemoryInput): Promise<DryRunResult> => {
   const base: DryRunResult = {
     would_conflict: false,
     subtype: null,
@@ -811,7 +811,7 @@ export async function dryRunWrite(input: WriteMemoryInput): Promise<DryRunResult
 }
 
 // --- 検索: semantic 近傍（§5.2） ---
-export async function searchMemories(p: SearchInput) {
+export const searchMemories = async(p: SearchInput) => {
   const { embedding: vec, model } = await embed(p.q);
   const vecJson = JSON.stringify(vec);
   const conds = [
@@ -860,7 +860,7 @@ export async function searchMemories(p: SearchInput) {
 }
 
 // --- 前提の要約（GET /memory/context, §5.2） ---
-export async function buildContext(scope: { type: string; id: string }, maxItems: number) {
+export const buildContext = async(scope: { type: string; id: string }, maxItems: number) => {
   const constraints = await db.select().from(memories)
     .where(and(eq(memories.status, "active"), eq(memories.type, "constraint"),
       eq(memories.scopeType, scope.type), eq(memories.scopeId, scope.id)));
@@ -881,7 +881,7 @@ export async function buildContext(scope: { type: string; id: string }, maxItems
 // ===== GitHub issue bot (src/bots/github.ts) =====
 
 // HMAC-SHA256 検証（GitHub webhook)
-export function verifyGithubSignature(raw: string, sig: string | undefined): boolean {
+export const verifyGithubSignature =(raw: string, sig: string | undefined): boolean => {
   const secret = process.env.GITHUB_WEBHOOK_SECRET ?? "";
   if (!secret || !sig) return false;
   const mac = createHmac("sha256", secret).update(raw).digest("hex");
@@ -898,7 +898,7 @@ const TYPE_LABELS: Record<string, "decision" | "fact" | "constraint" | "preferen
   "type:todo": "todo",
 };
 
-interface GithubIssue {
+type GithubIssue = {
   title?: string;
   body?: string | null;
   html_url?: string;
@@ -908,13 +908,13 @@ interface GithubIssue {
 }
 
 // issue本文から "### 見出し" 直下を取り出す（issueフォームの欄に対応）
-function section(body: string, heading: string): string {
+const section =(body: string, heading: string): string => {
   const re = new RegExp("###\\s*" + heading + "\\s*\\n([\\s\\S]*?)(?=\\n###|$)");
   const m = body.match(re);
   return m ? m[1].trim() : "";
 }
 
-export async function handleGithubIssue(payload: unknown): Promise<{ ok: boolean; skipped?: string; memory?: unknown; conflict?: unknown }> {
+export const handleGithubIssue = async(payload: unknown): Promise<{ ok: boolean; skipped?: string; memory?: unknown; conflict?: unknown }> => {
   const p = payload as { action?: string; issue?: GithubIssue; repository?: { name?: string } };
   const issue = p.issue;
   if (!issue) return { ok: false, skipped: "not an issue event" };
@@ -970,7 +970,7 @@ export async function handleGithubIssue(payload: unknown): Promise<{ ok: boolean
   }
 }
 
-async function addLabel(issue: GithubIssue, name: string) {
+const addLabel = async(issue: GithubIssue, name: string) => {
   const token = process.env.GITHUB_TOKEN;
   if (!token || !issue.url) return;
   await fetch(issue.url + "/labels", {
@@ -983,7 +983,7 @@ async function addLabel(issue: GithubIssue, name: string) {
 // ===== Slack /why bot (src/bots/slack.ts) =====
 
 // Slack 署名検証（v0=HMAC-SHA256(signingSecret, "v0:ts:body"))
-export function verifySlackSignature(raw: string, sig: string | undefined, ts: string | undefined): boolean {
+export const verifySlackSignature =(raw: string, sig: string | undefined, ts: string | undefined): boolean => {
   const secret = process.env.SLACK_SIGNING_SECRET ?? "";
   if (!secret || !sig || !ts) return false;
   if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) return false;
@@ -993,7 +993,7 @@ export function verifySlackSignature(raw: string, sig: string | undefined, ts: s
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-export async function handleSlack(raw: string) {
+export const handleSlack = async(raw: string) => {
   const params = new URLSearchParams(raw);
   const text = (params.get("text") ?? "").trim();
   if (!text) {
@@ -1042,7 +1042,7 @@ export async function handleSlack(raw: string) {
 
 // 忘却: 期限を過ぎたactive記憶を expired へ（§3.4/§12.4）
 // tx内で行ロックを取り直し、並走イベントに取りこぼさない (M02)
-export async function ttlSweep(): Promise<number> {
+export const ttlSweep = async(): Promise<number> => {
   const now = new Date();
   const victims = await db.select().from(memories)
     .where(and(eq(memories.status, "active"), isNotNull(memories.expiresAt), lt(memories.expiresAt, now)));
@@ -1083,7 +1083,7 @@ export async function ttlSweep(): Promise<number> {
 
 // 監査: 直近25時間の revision 履歴を吐き出す。本骨格では Vercel ログへ
 // （外部保管・S3配信はフェーズ3。窓を25hにして多重実行に強くしている）
-export async function auditExport(): Promise<number> {
+export const auditExport = async(): Promise<number> => {
   const since = new Date(Date.now() - 25 * 3600000);
   const rows = await db.select().from(memoryRevisions)
     .where(gte(memoryRevisions.changedAt, since));
@@ -1103,7 +1103,7 @@ export async function auditExport(): Promise<number> {
 
 export const app = new Hono<Env>();
 
-function problem(c: any, status: number, type: string, detail?: unknown) {
+const problem =(c: any, status: number, type: string, detail?: unknown) => {
   return c.json({
     type: "https://memory.example/errors/" + type,
     title: type,
@@ -1114,7 +1114,7 @@ function problem(c: any, status: number, type: string, detail?: unknown) {
 
 // 409 の導線 (#4, M05): AI が次の一手に迷わないよう具体的な行動例を添える。
 // 409 は差し戻して終わりではなく、再提出の道を示すための応答にする。
-function nextActionsFor(subtype: string, candidates: unknown[]): Array<Record<string, unknown>> {
+const nextActionsFor =(subtype: string, candidates: unknown[]): Array<Record<string, unknown>> => {
   const ids = (candidates as Array<{ id?: string }>)
     .map((x) => x?.id)
     .filter((x): x is string => typeof x === "string");
@@ -1158,7 +1158,7 @@ function nextActionsFor(subtype: string, candidates: unknown[]): Array<Record<st
   }
 }
 
-function conflictOrError(c: any, e: unknown) {
+const conflictOrError =(c: any, e: unknown) => {
   if (e instanceof ConflictError) {
     return c.json({
       type: "https://memory.example/errors/similar-memories",
@@ -1178,7 +1178,7 @@ function conflictOrError(c: any, e: unknown) {
 // 参照ログ（会計層の種）。応答を遅らせないよう waitUntil に載せる
 // N-3, 2026-11-23: 実行文脈外 (batch等) では waitUntil が無いので fire-and-forget になる。
 // 取りこぼしの実測は reference_logs 側との差分で今後拾う。
-function reflog(c: any, kind: string, subject: string, scopeType: string, scopeId: string, query: string | null, resultCount: number) {
+const reflog =(c: any, kind: string, subject: string, scopeType: string, scopeId: string, query: string | null, resultCount: number) => {
   const p = db.insert(referenceLogs).values({
     kind, subject, scopeType, scopeId, query, resultCount,
   }).then(() => {}, () => {});
@@ -1468,20 +1468,20 @@ app.post("/hooks/slack", async (c) => {
 //    ここでは /api prefix を剥ぐ正規化だけ行う。どちらの意味論でも
 //    同一の routing に落ちる (v0.3 の素のパスがそのまま app に届く)。
 
-function stripApiPrefix(pathname: string): string {
+const stripApiPrefix =(pathname: string): string => {
   if (pathname === "/api") return "/";
   if (pathname.startsWith("/api/")) return pathname.slice("/api".length);
   return pathname;
 }
 
-function reqUrl(req: any): URL {
+const reqUrl =(req: any): URL => {
   const host = typeof req.headers?.get === "function"
     ? req.headers.get("host") ?? "localhost"
     : String(req.headers?.host ?? "localhost");
   return new URL(String(req.url || "/"), "https://" + host);
 }
 
-async function readBody(req: any): Promise<Buffer | undefined> {
+const readBody = async(req: any): Promise<Buffer | undefined> => {
   const method = String(req.method ?? "GET").toUpperCase();
   if (method === "GET" || method === "HEAD") return undefined;
   if (typeof req?.arrayBuffer === "function") return Buffer.from(await req.arrayBuffer());
@@ -1490,7 +1490,7 @@ async function readBody(req: any): Promise<Buffer | undefined> {
   return chunks.length ? Buffer.concat(chunks) : undefined;
 }
 
-async function handleWeb(request: Request): Promise<Response> {
+const handleWeb = async(request: Request): Promise<Response> => {
   try {
     const u = new URL(request.url);
     const stripped = stripApiPrefix(u.pathname);
@@ -1515,7 +1515,7 @@ async function handleWeb(request: Request): Promise<Response> {
   }
 }
 
-export default async function handler(req: any, res: any): Promise<Response | void> {
+export default async (req: any, res: any): Promise<Response | void> => {
   const isWeb = typeof req?.arrayBuffer === "function" && typeof res?.end !== "function";
   if (isWeb) return handleWeb(req as unknown as Request);
 

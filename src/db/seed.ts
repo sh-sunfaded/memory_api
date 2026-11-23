@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { createMemory, WriteMemory } from "../../api/[...path]";
 
 // 設計対話の決定を種として流し込む（ADRへのURLが根拠になる）
-async function main() {
+const main = async() => {
   const raw = await readFile(new URL("../../data/seed.json", import.meta.url), "utf8");
   const rows = JSON.parse(raw) as Array<Record<string, unknown>>;
   let ok = 0, fail = 0;
