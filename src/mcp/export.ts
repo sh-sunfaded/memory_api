@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import "dotenv/config";
 import { mkdirSync, writeFileSync } from "node:fs";
+import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { CorrectMemory, ContextQuery, SearchMemory, WriteMemory } from "../../api/[...path]";
 
@@ -11,6 +12,11 @@ import { CorrectMemory, ContextQuery, SearchMemory, WriteMemory } from "../../ap
 // NOTE: zod-to-json-schema 3.24 は zod 3.24 の内部型に追従していないため
 // cast で通す。ランタイムは zod の .parse ベースなので動作に影響なし。
 const S = (s: never) => zodToJsonSchema(s);
+
+// WriteMemory は superRefine 付きの ZodEffects で .omit を持たないため、
+// 内側の ZodObject を取り出してから omit する (M01: CI typecheck が拾った既存エラー)。
+// refine の検査(排他・必須)はサーバー側の parse が担うので、スキーマ出力には影響しない。
+const WriteMemoryObject = (WriteMemory as unknown as { _def: { schema: z.ZodObject<z.ZodRawShape> } })._def.schema;
 
 const tools = [
   {
@@ -26,7 +32,7 @@ const tools = [
   {
     name: "memory_write",
     description: "決定・事実・制約・好み・TODOを書く。decisionはevidence+reason必須。類似0.85超は409で差し戻される。",
-    inputSchema: S(WriteMemory.omit({ id: true }) as never),
+    inputSchema: S(WriteMemoryObject.omit({ id: true }) as never),
   },
   {
     name: "memory_correct",

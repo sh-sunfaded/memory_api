@@ -29,14 +29,14 @@ export async function tokens(): Promise<Auth> {
   for (const [k] of roles) {
     await db.delete(apiTokens).where(eq(apiTokens.name, "test-" + k));
   }
-  const out = {} as Auth;
+  const out: Record<string, string> = {};
   for (const [k, role] of roles) {
     const secret = "mem-test-" + k + "-" + randomBytes(12).toString("hex");
     await db.insert(apiTokens).values({ name: "test-" + k, role, tokenHash: hashToken(secret) });
-    (out as Record<string, string>)[k] = secret;
+    out[k] = secret;
   }
-  cached = out;
-  return out;
+  cached = out as unknown as Auth;
+  return cached;
 }
 
 // 1回限りのテスト専用トークン(レート制限の窓を汚さないため)
@@ -77,6 +77,10 @@ export async function req(
 }
 
 export async function closeDb(): Promise<void> {
-  const maybe = (db as unknown as { $client?: { end(): Promise<void> } }).$client;
-  await maybe?.end();
+  // serverのdbはlazy proxyで、function値はbindされて返る。postgresのSqlは
+  // functionなので $client がbind済みになり end が消える。よって実体の有無は
+  // 保証できない閉環なので、ベストエフォートに留め、無ければ Vitest の
+  // worker終了に任せる (forks pool なので開いたsocketでもハングしない)。
+  const client = (db as unknown as { $client?: { end?: () => Promise<void> } }).$client;
+  if (typeof client?.end === "function") await client.end();
 }
