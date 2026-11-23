@@ -31,7 +31,7 @@ import {
   customType, index, integer, jsonb, pgEnum, pgTable, primaryKey, text, timestamp, uuid,
 } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { Clock, Effect, Schema, SchemaIssue } from "effect";
+import { Cause, Clock, Context as EffectContext, Effect, Exit, Option, Schema, SchemaIssue } from "effect";
 import { createMiddleware } from "hono/factory";
 import { Hono } from "hono";
 import type { Context } from "hono";
@@ -498,8 +498,9 @@ export type SimilarCandidate = {
 // フィルタを通過する行が揃うまで探索を継続するので、ここを全近傍参照の
 // 前段に置く。未対応バージョンでは設定を諦めて従来の近似に戻す。
 // SET LOCAL なので効果は tx 内に閉じ、接続プールに設定は残さない。
-const vectorScan = async <T>(fn: (tx: TxT) => Promise<T>): Promise<T> => {
-  return db.transaction(async (tx) => {
+// M07c: db は引数で受ける (vectorScanOn)。Fx 側は Reference 経由で渡す。
+const vectorScanOn = async <T>(d: DbT, fn: (tx: TxT) => Promise<T>): Promise<T> => {
+  return d.transaction(async (tx) => {
     try {
       await tx.execute(sql`SET LOCAL hnsw.iterative_scan = strict_order`);
     } catch { /* pgvector < 0.8: GUC が無い。近似のまま諦める */ }
@@ -509,7 +510,8 @@ const vectorScan = async <T>(fn: (tx: TxT) => Promise<T>): Promise<T> => {
 
 // 書込直前の近傍検査（§5.1: 類似0.85超は409差し戻し）。
 // excludeId は訂正時の自分自身の除外に使う (M03)。
-export const similarActives = async (
+const similarActivesOn = async (
+  d: DbT,
   scope: { type: string; id: string },
   vec: number[],
   threshold: number,
@@ -518,7 +520,7 @@ export const similarActives = async (
 ): Promise<SimilarCandidate[]> => {
   const vecJson = JSON.stringify(vec);
   const excludeSql = excludeId ? sql` AND id <> ${excludeId}::uuid` : sql``;
-  const rows = await vectorScan((tx) => tx.execute(sql`
+  const rows = await vectorScanOn(d, (tx) => tx.execute(sql`
     SELECT id, type, title, valid_from,
            1 - (embedding <=> ${vecJson}::vector) AS similarity
     FROM memories
@@ -532,7 +534,73 @@ export const similarActives = async (
     .map((r) => ({ ...r, similarity: Number(r.similarity) }));
 }
 
+// 旧名 export は互換ラッパ (M07c)。本体は DI 可能な similarActivesOn。
+export const similarActives = (
+  scope: { type: string; id: string },
+  vec: number[],
+  threshold: number,
+  k = 5,
+  excludeId?: string,
+): Promise<SimilarCandidate[]> => similarActivesOn(db, scope, vec, threshold, k, excludeId);
+
 // ===== memories (src/lib/memories.ts) =====
+
+// ===== M07c service core (2026-11-23): 8関数を Effect プログラム化 =====
+// 本体は *Fx (createMemoryFx 等)。Db/Embeddings は Context.Reference で、
+// 時刻は Clock から取る。Reference は既定実装 (defaultValue) を内蔵するので
+// Layer 無しの Effect.runPromise がそのまま走る (canary と同じ仕組み)。
+// テスト (M07e) は Effect.provideService で差し替える。
+// 旧名 export (createMemory 等) は routes/seed/golden/bot/test の呼び出し
+// 契約 (await + throw) を変えない薄い互換ラッパ。
+//
+// 失敗の契約: 業務失敗 (ApiError/ConflictError) は failure チャネル。
+// db/embedding の promise 拒絶は ServiceDefect(cause) に包み、runService が
+// cause を開いて再 throw する (runPromise が fail 値を reject する形は
+// runtime 実測済み。instanceof 分岐が移行前のまま効く)。
+
+export class ServiceDefect {
+  constructor(public cause: unknown) {}
+}
+
+export type ServiceFail = ApiError | ConflictError | ServiceDefect;
+
+export const Db = EffectContext.Reference("Db", { defaultValue: () => db });
+
+export const Embeddings = EffectContext.Reference("Embeddings", {
+  defaultValue: () => ({ embed }),
+});
+
+// 互換ラッパの実体。ServiceDefect は cause を開いて再 throw する
+// (route/bot の例外分岐が見るオブジェクトは移行前と同一)。
+const runService = async <A, E>(program: Effect.Effect<A, E, never>): Promise<A> => {
+  try {
+    return await Effect.runPromise(program);
+  } catch (e) {
+    if (e instanceof ServiceDefect) throw e.cause;
+    throw e;
+  }
+}
+
+// db 呼び出しを Effect に載せる。db 実体は Reference から取るので、
+// テストでの差し替え (M07e) はここで効く。tx 全体を1つの promise として
+// 包む時も同じ (tx 内の throw は promise 拒絶 → ServiceDefect(cause))。
+const dbA = <A>(f: (d: DbT) => Promise<A>): Effect.Effect<A, ServiceDefect, never> =>
+  Effect.gen(function* () {
+    const d = yield* Db;
+    return yield* Effect.tryPromise({
+      try: () => f(d),
+      catch: (cause) => new ServiceDefect(cause),
+    });
+  });
+
+const embedA = (text: string): Effect.Effect<EmbeddingResult, ServiceDefect, never> =>
+  Effect.gen(function* () {
+    const svc = yield* Embeddings;
+    return yield* Effect.tryPromise({
+      try: () => svc.embed(text),
+      catch: (cause) => new ServiceDefect(cause),
+    });
+  });
 
 export const simThreshold = (): number => {
   return Number(process.env.SIM_THRESHOLD ?? "0.85");
@@ -612,242 +680,287 @@ export const memView = (row: MemoryRow) => {
 }
 
 // --- 書込: 埋め込み → 近傍検査 → tx で supersede+insert（§5.1/§12.4） ---
+// M07c: Effect プログラムが本体。旧名の createMemory は互換ラッパ。
+export const createMemoryFx = (
+  input: WriteMemoryInput,
+  createdBy: string,
+  trust: "verified" | "provisional" | "external" = "provisional",
+): Effect.Effect<MemoryRow, ServiceFail, never> =>
+  Effect.gen(function* () {
+    // N-5, 2026-11-23: 明示id指定の重複は類似ガードより先に返す。
+    // 同一内容の再送は先に similar-actives に当たって表向きの種が変わるため、
+    // id指定のある再送は id の衝突として告知する。埋め込み前に検査すれば
+    // 無駄な embedding 呼び出しも省ける。tx 内にも並走背後の窓を残す。
+    if (input.id) {
+      const dupId = input.id;
+      const [dup] = yield* dbA((d) => d.select({ id: memories.id }).from(memories)
+        .where(eq(memories.id, dupId)).limit(1));
+      if (dup) {
+        return yield* Effect.fail(new ConflictError("duplicate-id", [], "指定された id は既に存在する"));
+      }
+    }
+
+    const { embedding, model } = yield* embedA(input.title + "\n" + input.content);
+
+    if (!input.confirm && !input.supersedes) {
+      const candidates = yield* dbA((d) => similarActivesOn(d, input.scope, embedding, simThreshold()));
+      if (candidates.length > 0) {
+        return yield* Effect.fail(new ConflictError("similar-actives", candidates));
+      }
+    }
+
+    // 時刻は Clock から1点だけ取る (移行前の Date.now() 相当を変えない)。
+    const now = new Date(yield* Clock.currentTimeMillis);
+    const expiresAt = input.ttl_days
+      ? new Date(now.getTime() + input.ttl_days * 86400000)
+      : null;
+
+    return yield* dbA((d) => d.transaction(async (tx) => {
+      // N-5, 2026-11-23: 並走で前段検査を抜けた場合の背後の窓。ここでも
+      // 一意制約違反 (23505) が素の500にならないように検査して 409 を返す。
+      if (input.id) {
+        const dupId = input.id;
+        const [dup] = await tx.select({ id: memories.id }).from(memories)
+          .where(eq(memories.id, dupId)).limit(1);
+        if (dup) {
+          throw new ConflictError("duplicate-id", [], "指定された id は既に存在する");
+        }
+      }
+      if (input.supersedes) {
+        const [old] = await tx.select().from(memories)
+          .where(and(eq(memories.id, input.supersedes), eq(memories.status, "active")))
+          .limit(1)
+          .for("update");
+        if (!old) {
+          throw new ConflictError("supersedes-target-not-active", [], "supersedes 対象が active でない");
+        }
+        assertEvent(old.status, "supersede");
+        const rev = await nextRevision(tx, old.id, old.revision);
+        await tx.update(memories)
+          .set({ status: "superseded", revision: rev, updatedAt: now })
+          .where(eq(memories.id, old.id));
+        await tx.insert(memoryRevisions).values({
+          memoryId: old.id,
+          revision: rev,
+          snapshot: snapshot(old),
+          event: "supersede",
+          changedBy: createdBy,
+          changedAt: now,
+          note: "superseded by: " + input.title,
+        });
+      }
+
+      const [row] = await tx.insert(memories).values({
+        ...(input.id ? { id: input.id } : {}),
+        type: input.type,
+        scopeType: input.scope.type,
+        scopeId: input.scope.id,
+        title: input.title,
+        content: input.content,
+        reason: input.reason ?? null,
+        evidence: input.evidence ?? [],
+        embedding,
+        embeddingModel: model,
+        trust,
+        supersedes: input.supersedes ?? null,
+        tags: [...(input.tags ?? [])],
+        expiresAt,
+        createdBy,
+      }).returning();
+      return row;
+    }));
+  });
+
+// 旧名 export は互換ラッパ (M07c)。呼び出し契約 (await + throw) を変えない。
 export const createMemory = async (
   input: WriteMemoryInput,
   createdBy: string,
   trust: "verified" | "provisional" | "external" = "provisional",
-): Promise<MemoryRow> => {
-  // N-5, 2026-11-23: 明示id指定の重複は類似ガードより先に返す。
-  // 同一内容の再送は先に similar-actives に当たって表向きの種が変わるため、
-  // id指定のある再送は id の衝突として告知する。埋め込み前に検査すれば
-  // 無駄な embedding 呼び出しも省ける。tx 内にも並走背後の窓を残す。
-  if (input.id) {
-    const [dup] = await db.select({ id: memories.id }).from(memories)
-      .where(eq(memories.id, input.id)).limit(1);
-    if (dup) {
-      throw new ConflictError("duplicate-id", [], "指定された id は既に存在する");
-    }
-  }
-
-  const { embedding, model } = await embed(input.title + "\n" + input.content);
-
-  if (!input.confirm && !input.supersedes) {
-    const candidates = await similarActives(input.scope, embedding, simThreshold());
-    if (candidates.length > 0) {
-      throw new ConflictError("similar-actives", candidates);
-    }
-  }
-
-  const expiresAt = input.ttl_days
-    ? new Date(Date.now() + input.ttl_days * 86400000)
-    : null;
-
-  return db.transaction(async (tx) => {
-    // N-5, 2026-11-23: 並走で前段検査を抜けた場合の背後の窓。ここでも
-    // 一意制約違反 (23505) が素の500にならないように検査して 409 を返す。
-    if (input.id) {
-      const [dup] = await tx.select({ id: memories.id }).from(memories)
-        .where(eq(memories.id, input.id)).limit(1);
-      if (dup) {
-        throw new ConflictError("duplicate-id", [], "指定された id は既に存在する");
-      }
-    }
-    if (input.supersedes) {
-      const [old] = await tx.select().from(memories)
-        .where(and(eq(memories.id, input.supersedes), eq(memories.status, "active")))
-        .limit(1)
-        .for("update");
-      if (!old) {
-        throw new ConflictError("supersedes-target-not-active", [], "supersedes 対象が active でない");
-      }
-      assertEvent(old.status, "supersede");
-      const rev = await nextRevision(tx, old.id, old.revision);
-      await tx.update(memories)
-        .set({ status: "superseded", revision: rev, updatedAt: new Date() })
-        .where(eq(memories.id, old.id));
-      await tx.insert(memoryRevisions).values({
-        memoryId: old.id,
-        revision: rev,
-        snapshot: snapshot(old),
-        event: "supersede",
-        changedBy: createdBy,
-        changedAt: new Date(),
-        note: "superseded by: " + input.title,
-      });
-    }
-
-    const [row] = await tx.insert(memories).values({
-      ...(input.id ? { id: input.id } : {}),
-      type: input.type,
-      scopeType: input.scope.type,
-      scopeId: input.scope.id,
-      title: input.title,
-      content: input.content,
-      reason: input.reason ?? null,
-      evidence: input.evidence ?? [],
-      embedding,
-      embeddingModel: model,
-      trust,
-      supersedes: input.supersedes ?? null,
-      tags: [...(input.tags ?? [])],
-      expiresAt,
-      createdBy,
-    }).returning();
-    return row;
-  });
-}
+): Promise<MemoryRow> => runService(createMemoryFx(input, createdBy, trust));
 
 // --- 訂正: snapshot を残して revision+1（§3.2/§5.1） ---
 // M03 (2026-11-23): 訂正後の本体の姿に書込ルールを再適用する。
 // 旧実装は (a) 類似ガードを素通り、(b) titleだけの変更で再埋め込みしない、
 // (c) 制約にTTLを付けられる、(d) 決定からevidence/reasonを抜ける、の4点が
 // PATCH経由で破れる道だった。以後マージ後の姿が全規則を通ってから書く。
+export const correctMemoryFx = (
+  id: string,
+  patch: CorrectInput,
+  changedBy: string,
+): Effect.Effect<MemoryRow, ServiceFail, never> =>
+  Effect.gen(function* () {
+    // 時刻は Clock から1点だけ取る (ttl再計算・snapshot・updatedAtの基準)。
+    const now = new Date(yield* Clock.currentTimeMillis);
+
+    // まず現状を読んでマージ後の姿を確定する (ガードはtx外で先に済ませる)
+    const [old] = yield* dbA((d) => d.select().from(memories)
+      .where(and(eq(memories.id, id), eq(memories.status, "active"))).limit(1));
+    if (!old) return yield* Effect.fail(new ConflictError("target-not-active", [], "対象が active でない"));
+
+    const merged = {
+      title: patch.title ?? old.title,
+      content: patch.content ?? old.content,
+      reason: patch.reason === undefined ? old.reason : patch.reason,
+      evidence: patch.evidence ?? old.evidence,
+      ttl_days: patch.ttl_days === undefined
+        ? (old.expiresAt ? Math.ceil((old.expiresAt.getTime() - now.getTime()) / 86400000) : null)
+        : patch.ttl_days,
+    };
+
+    // (c)+(d): type別規則 (§5.1) をマージ後の姿に再適用
+    const issues = typeRuleIssues({
+      type: old.type,
+      ttl_days: merged.ttl_days,
+      reason: merged.reason,
+      evidence: merged.evidence,
+    });
+    if (issues.length > 0) {
+      return yield* Effect.fail(new ApiError(400, "validation", issues.join(" / ")));
+    }
+
+    // (b): title か content が変わるなら必ず新しい埋め込みを作る
+    const reEmbed = patch.title !== undefined || patch.content !== undefined;
+    const next = reEmbed ? yield* embedA(merged.title + "\n" + merged.content) : null;
+
+    // (a): 訂正後の姿で近傍ガードを掛け直す (自分自身は除外)
+    if (next) {
+      const near = yield* dbA((d) => similarActivesOn(
+        d,
+        { type: old.scopeType, id: old.scopeId },
+        next.embedding,
+        simThreshold(),
+        5,
+        old.id,
+      ));
+      if (near.length > 0) return yield* Effect.fail(new ConflictError("similar-actives", near));
+    }
+
+    return yield* dbA((d) => d.transaction(async (tx) => {
+      const [locked] = await tx.select().from(memories)
+        .where(and(eq(memories.id, id), eq(memories.status, "active"))).limit(1)
+        .for("update");
+      if (!locked) throw new ConflictError("target-not-active", [], "対象が active でない");
+      assertEvent(locked.status, "correct");
+      const rev = await nextRevision(tx, locked.id, locked.revision);
+
+      await tx.insert(memoryRevisions).values({
+        memoryId: locked.id,
+        revision: rev,
+        snapshot: snapshot(locked),
+        event: "correct",
+        changedBy,
+        changedAt: now,
+        note: patch.note ?? null,
+      });
+
+      const [row] = await tx.update(memories).set({
+        title: merged.title,
+        content: merged.content,
+        reason: merged.reason,
+        evidence: merged.evidence,
+        embedding: next?.embedding ?? old.embedding,
+        embeddingModel: next?.model ?? old.embeddingModel,
+        expiresAt: patch.ttl_days === undefined
+          ? old.expiresAt
+          : patch.ttl_days === null
+            ? null
+            : new Date(now.getTime() + patch.ttl_days * 86400000),
+        revision: rev,
+        updatedAt: now,
+      }).where(eq(memories.id, id)).returning();
+      return row;
+    }));
+  });
+
+// 旧名 export は互換ラッパ (M07c)。
 export const correctMemory = async (
   id: string,
   patch: CorrectInput,
   changedBy: string,
-): Promise<MemoryRow> => {
-  // まず現状を読んでマージ後の姿を確定する (ガードはtx外で先に済ませる)
-  const [old] = await db.select().from(memories)
-    .where(and(eq(memories.id, id), eq(memories.status, "active"))).limit(1);
-  if (!old) throw new ConflictError("target-not-active", [], "対象が active でない");
-
-  const merged = {
-    title: patch.title ?? old.title,
-    content: patch.content ?? old.content,
-    reason: patch.reason === undefined ? old.reason : patch.reason,
-    evidence: patch.evidence ?? old.evidence,
-    ttl_days: patch.ttl_days === undefined
-      ? (old.expiresAt ? Math.ceil((old.expiresAt.getTime() - Date.now()) / 86400000) : null)
-      : patch.ttl_days,
-  };
-
-  // (c)+(d): type別規則 (§5.1) をマージ後の姿に再適用
-  const issues = typeRuleIssues({
-    type: old.type,
-    ttl_days: merged.ttl_days,
-    reason: merged.reason,
-    evidence: merged.evidence,
-  });
-  if (issues.length > 0) throw new ApiError(400, "validation", issues.join(" / "));
-
-  // (b): title か content が変わるなら必ず新しい埋め込みを作る
-  const reEmbed = patch.title !== undefined || patch.content !== undefined;
-  const next = reEmbed ? await embed(merged.title + "\n" + merged.content) : null;
-
-  // (a): 訂正後の姿で近傍ガードを掛け直す (自分自身は除外)
-  if (next) {
-    const near = await similarActives(
-      { type: old.scopeType, id: old.scopeId },
-      next.embedding,
-      simThreshold(),
-      5,
-      old.id,
-    );
-    if (near.length > 0) throw new ConflictError("similar-actives", near);
-  }
-
-  return db.transaction(async (tx) => {
-    const [locked] = await tx.select().from(memories)
-      .where(and(eq(memories.id, id), eq(memories.status, "active"))).limit(1)
-      .for("update");
-    if (!locked) throw new ConflictError("target-not-active", [], "対象が active でない");
-    assertEvent(locked.status, "correct");
-    const rev = await nextRevision(tx, locked.id, locked.revision);
-
-    await tx.insert(memoryRevisions).values({
-      memoryId: locked.id,
-      revision: rev,
-      snapshot: snapshot(locked),
-      event: "correct",
-      changedBy,
-      changedAt: new Date(),
-      note: patch.note ?? null,
-    });
-
-    const [row] = await tx.update(memories).set({
-      title: merged.title,
-      content: merged.content,
-      reason: merged.reason,
-      evidence: merged.evidence,
-      embedding: next?.embedding ?? old.embedding,
-      embeddingModel: next?.model ?? old.embeddingModel,
-      expiresAt: patch.ttl_days === undefined
-        ? old.expiresAt
-        : patch.ttl_days === null
-          ? null
-          : new Date(Date.now() + patch.ttl_days * 86400000),
-      revision: rev,
-      updatedAt: new Date(),
-    }).where(eq(memories.id, id)).returning();
-    return row;
-  });
-}
+): Promise<MemoryRow> => runService(correctMemoryFx(id, patch, changedBy));
 
 // --- 削除: 論理削除 + snapshot（§3.2）。生きた証拠はどの状態からでも冥送する ---
-export const deleteMemory = async (id: string, changedBy: string): Promise<MemoryRow> => {
-  return db.transaction(async (tx) => {
-    const [old] = await tx.select().from(memories)
-      .where(eq(memories.id, id)).limit(1)
-      .for("update");
-    if (!old) throw new ConflictError("target-missing", [], "対象が無い");
-    assertEvent(old.status, "delete");
-    const rev = await nextRevision(tx, old.id, old.revision);
+export const deleteMemoryFx = (
+  id: string,
+  changedBy: string,
+): Effect.Effect<MemoryRow, ServiceFail, never> =>
+  Effect.gen(function* () {
+    const now = new Date(yield* Clock.currentTimeMillis);
+    return yield* dbA((d) => d.transaction(async (tx) => {
+      const [old] = await tx.select().from(memories)
+        .where(eq(memories.id, id)).limit(1)
+        .for("update");
+      if (!old) throw new ConflictError("target-missing", [], "対象が無い");
+      assertEvent(old.status, "delete");
+      const rev = await nextRevision(tx, old.id, old.revision);
 
-    await tx.insert(memoryRevisions).values({
-      memoryId: old.id,
-      revision: rev,
-      snapshot: snapshot(old),
-      event: "delete",
-      changedBy,
-      changedAt: new Date(),
-    });
-    const [row] = await tx.update(memories)
-      .set({ status: "deleted", revision: rev, updatedAt: new Date() })
-      .where(eq(memories.id, id)).returning();
-    return row;
+      await tx.insert(memoryRevisions).values({
+        memoryId: old.id,
+        revision: rev,
+        snapshot: snapshot(old),
+        event: "delete",
+        changedBy,
+        changedAt: now,
+      });
+      const [row] = await tx.update(memories)
+        .set({ status: "deleted", revision: rev, updatedAt: now })
+        .where(eq(memories.id, id)).returning();
+      return row;
+    }));
   });
-}
+
+// 旧名 export は互換ラッパ (M07c)。
+export const deleteMemory = async (id: string, changedBy: string): Promise<MemoryRow> =>
+  runService(deleteMemoryFx(id, changedBy));
 
 // --- 復活 (#2, M05): deleted/superseded/expired から active へ戻す。admin専用。 ---
 // 置換の後継 (supersedes=このid で active な行) が残っている間は戻さない:
 // 二重activeは「どちらが正か」を機械的に決められないので、人間に後始末を委ねる。
 // todo は TTL 必須 (§5.1) なので、戻すなら bot と同じ既定の14日で作り直す。
 // それ以外の型は TTL を外して恒久的な active に戻す。
+export const restoreMemoryFx = (
+  id: string,
+  note: string | null,
+  changedBy: string,
+): Effect.Effect<MemoryRow, ServiceFail, never> =>
+  Effect.gen(function* () {
+    const now = new Date(yield* Clock.currentTimeMillis);
+    return yield* dbA((d) => d.transaction(async (tx) => {
+      const [old] = await tx.select().from(memories)
+        .where(eq(memories.id, id)).limit(1).for("update");
+      if (!old) throw new ConflictError("target-missing", [], "対象が無い");
+      assertEvent(old.status, "restore");
+      const [sup] = await tx.select({ id: memories.id, title: memories.title })
+        .from(memories)
+        .where(and(eq(memories.supersedes, id), eq(memories.status, "active")))
+        .limit(1);
+      if (sup) {
+        throw new ConflictError("superseder-active", [sup],
+          "置換後継がまだ active。先に後継を delete するか別の道を整えること");
+      }
+      const rev = await nextRevision(tx, old.id, old.revision);
+      await tx.insert(memoryRevisions).values({
+        memoryId: old.id, revision: rev, snapshot: snapshot(old),
+        event: "restore", changedBy, changedAt: now, note,
+      });
+      const [row] = await tx.update(memories)
+        .set({
+          status: "active",
+          expiresAt: old.type === "todo" ? new Date(now.getTime() + 14 * 86400_000) : null,
+          revision: rev,
+          updatedAt: now,
+        })
+        .where(eq(memories.id, id)).returning();
+      return row;
+    }));
+  });
+
+// 旧名 export は互換ラッパ (M07c)。
 export const restoreMemory = async (
   id: string,
   note: string | null,
   changedBy: string,
-): Promise<MemoryRow> => {
-  return db.transaction(async (tx) => {
-    const [old] = await tx.select().from(memories)
-      .where(eq(memories.id, id)).limit(1).for("update");
-    if (!old) throw new ConflictError("target-missing", [], "対象が無い");
-    assertEvent(old.status, "restore");
-    const [sup] = await tx.select({ id: memories.id, title: memories.title })
-      .from(memories)
-      .where(and(eq(memories.supersedes, id), eq(memories.status, "active")))
-      .limit(1);
-    if (sup) {
-      throw new ConflictError("superseder-active", [sup],
-        "置換後継がまだ active。先に後継を delete するか別の道を整えること");
-    }
-    const rev = await nextRevision(tx, old.id, old.revision);
-    await tx.insert(memoryRevisions).values({
-      memoryId: old.id, revision: rev, snapshot: snapshot(old),
-      event: "restore", changedBy, changedAt: new Date(), note,
-    });
-    const [row] = await tx.update(memories)
-      .set({
-        status: "active",
-        expiresAt: old.type === "todo" ? new Date(Date.now() + 14 * 86400_000) : null,
-        revision: rev,
-        updatedAt: new Date(),
-      })
-      .where(eq(memories.id, id)).returning();
-    return row;
-  });
-}
+): Promise<MemoryRow> => runService(restoreMemoryFx(id, note, changedBy));
 
 // --- 予行演習 (#5, M05): 保存せずに書込検査だけ通す。 ---
 // createMemory と同じ順で id衝突 → 埋め込み → 近傍 → supersedes対象を見る。
@@ -860,115 +973,144 @@ export type DryRunResult = {
   est_tokens: number;
 }
 
-export const dryRunWrite = async (input: WriteMemoryInput): Promise<DryRunResult> => {
-  const base: DryRunResult = {
-    would_conflict: false,
-    subtype: null,
-    candidates: [],
-    conflict_message: null,
-    est_tokens: Math.ceil((input.title.length + input.content.length) / 2.2),
-  };
-  try {
-    if (input.id) {
-      const [dup] = await db.select({ id: memories.id }).from(memories)
-        .where(eq(memories.id, input.id)).limit(1);
-      if (dup) throw new ConflictError("duplicate-id", [], "指定された id は既に存在する");
-    }
-    const { embedding } = await embed(input.title + "\n" + input.content);
-    if (!input.confirm && !input.supersedes) {
-      const candidates = await similarActives(input.scope, embedding, simThreshold());
-      if (candidates.length > 0) throw new ConflictError("similar-actives", candidates);
-    }
-    if (input.supersedes) {
-      const [target] = await db.select({ id: memories.id }).from(memories)
-        .where(and(eq(memories.id, input.supersedes), eq(memories.status, "active")))
-        .limit(1);
-      if (!target) {
-        throw new ConflictError("supersedes-target-not-active", [], "supersedes 対象が active でない");
+// M07c: Effect プログラム化。ConflictError を結果に畳み込むのに Effect.either は
+// v4 に無い (d.ts実測) ので Effect.exit + Cause.findErrorOption を使う
+// (runtime 実測済み: fail 値が Cause からそのまま取り出せる)。
+export const dryRunWriteFx = (
+  input: WriteMemoryInput,
+): Effect.Effect<DryRunResult, ServiceDefect, never> =>
+  Effect.gen(function* () {
+    const base: DryRunResult = {
+      would_conflict: false,
+      subtype: null,
+      candidates: [],
+      conflict_message: null,
+      est_tokens: Math.ceil((input.title.length + input.content.length) / 2.2),
+    };
+    // createMemoryFx と同じ検査順 (id衝突 → 埋め込み → 近傍 → supersedes対象)。
+    const attempt: Effect.Effect<boolean, ConflictError | ServiceDefect, never> = Effect.gen(function* () {
+      if (input.id) {
+        const dupId = input.id;
+        const [dup] = yield* dbA((d) => d.select({ id: memories.id }).from(memories)
+          .where(eq(memories.id, dupId)).limit(1));
+        if (dup) yield* Effect.fail(new ConflictError("duplicate-id", [], "指定された id は既に存在する"));
       }
-    }
-  } catch (e) {
-    if (e instanceof ConflictError) {
+      const { embedding } = yield* embedA(input.title + "\n" + input.content);
+      if (!input.confirm && !input.supersedes) {
+        const candidates = yield* dbA((d) => similarActivesOn(d, input.scope, embedding, simThreshold()));
+        if (candidates.length > 0) yield* Effect.fail(new ConflictError("similar-actives", candidates));
+      }
+      if (input.supersedes) {
+        const targetId = input.supersedes;
+        const [target] = yield* dbA((d) => d.select({ id: memories.id }).from(memories)
+          .where(and(eq(memories.id, targetId), eq(memories.status, "active")))
+          .limit(1));
+        if (!target) {
+          yield* Effect.fail(new ConflictError("supersedes-target-not-active", [], "supersedes 対象が active でない"));
+        }
+      }
+      return true;
+    });
+    // 当たるか否かを問う口なので、ConflictError は 409 にせず結果の一部に
+    // 畳み込む (旧 try/catch と同じ導線)。
+    const ex = yield* Effect.exit(attempt);
+    if (Exit.isSuccess(ex)) return base;
+    const err = Option.getOrNull(Cause.findErrorOption(ex.cause));
+    if (err instanceof ConflictError) {
       return {
         ...base,
         would_conflict: true,
-        subtype: e.subtype,
-        candidates: e.candidates,
-        conflict_message: String(e.message),
+        subtype: err.subtype,
+        candidates: err.candidates,
+        conflict_message: String(err.message),
       };
     }
-    throw e; // 埋め込み失敗などは 500 経路に任せる
-  }
-  return base;
-}
+    // 埋め込み失敗などは 500 経路に任せる (die/interrupt も defect に開く)
+    return yield* Effect.fail(err instanceof ServiceDefect ? err : new ServiceDefect(ex.cause));
+  });
+
+// 旧名 export は互換ラッパ (M07c)。
+export const dryRunWrite = async (input: WriteMemoryInput): Promise<DryRunResult> =>
+  runService(dryRunWriteFx(input));
 
 // --- 検索: semantic 近傍（§5.2） ---
-export const searchMemories = async (p: SearchInput) => {
-  const { embedding: vec, model } = await embed(p.q);
-  const vecJson = JSON.stringify(vec);
-  const conds = [
-    eq(memories.status, "active"),
-    isNotNull(memories.embedding),
-    eq(memories.scopeType, p.scope.type),
-    eq(memories.scopeId, p.scope.id),
-    inArray(memories.trust, [...p.trust]),
-    p.types && p.types.length > 0 ? inArray(memories.type, [...p.types]) : undefined,
-    p.as_of ? lte(memories.validFrom, new Date(p.as_of)) : undefined,
-  ].filter(Boolean);
-  // 近傍索引の窓を通す (vectorScan, M05): HNSW はフィルタ (scope/trust 等) を
-  // 無視して全体近傍のみ返すので、 iterative scan なしでは該当行が 0 件に
-  // なる実測があった。ここも tx 内で SET LOCAL してから同じ接続で読む。
-  const rows = await vectorScan((tx) => tx.select({
-    id: memories.id,
-    type: memories.type,
-    title: memories.title,
-    content: memories.content,
-    reason: memories.reason,
-    evidence: memories.evidence,
-    trust: memories.trust,
-    supersedes: memories.supersedes,
-    validFrom: memories.validFrom,
-    similarity: sql<number>`1 - (embedding <=> ${vecJson}::vector)`,
-  }).from(memories)
-    .where(and(...conds))
-    .orderBy(sql`embedding <=> ${vecJson}::vector`)
-    .limit(p.limit));
-  return {
-    matched_by: ["semantic"] as string[],
-    model,
-    results: rows.map((r) => ({
-      id: r.id,
-      type: r.type,
-      title: r.title,
-      content: r.content,
-      reason: r.reason,
-      evidence: r.evidence,
-      trust: r.trust,
-      supersedes: r.supersedes,
-      valid_from: r.validFrom.toISOString(),
-      similarity: Number(r.similarity),
-    })),
-  };
-}
+// M07c: Effect プログラム化。返り値の形は移行前と同じ。
+export const searchMemoriesFx = (p: SearchInput) =>
+  Effect.gen(function* () {
+    const { embedding: vec, model } = yield* embedA(p.q);
+    const vecJson = JSON.stringify(vec);
+    const conds = [
+      eq(memories.status, "active"),
+      isNotNull(memories.embedding),
+      eq(memories.scopeType, p.scope.type),
+      eq(memories.scopeId, p.scope.id),
+      inArray(memories.trust, [...p.trust]),
+      p.types && p.types.length > 0 ? inArray(memories.type, [...p.types]) : undefined,
+      p.as_of ? lte(memories.validFrom, new Date(p.as_of)) : undefined,
+    ].filter(Boolean);
+    // 近傍索引の窓を通す (vectorScanOn, M05): HNSW はフィルタ (scope/trust 等) を
+    // 無視して全体近傍のみ返すので、 iterative scan なしでは該当行が 0 件に
+    // なる実測があった。ここも tx 内で SET LOCAL してから同じ接続で読む。
+    const rows = yield* dbA((d) => vectorScanOn(d, (tx) => tx.select({
+      id: memories.id,
+      type: memories.type,
+      title: memories.title,
+      content: memories.content,
+      reason: memories.reason,
+      evidence: memories.evidence,
+      trust: memories.trust,
+      supersedes: memories.supersedes,
+      validFrom: memories.validFrom,
+      similarity: sql<number>`1 - (embedding <=> ${vecJson}::vector)`,
+    }).from(memories)
+      .where(and(...conds))
+      .orderBy(sql`embedding <=> ${vecJson}::vector`)
+      .limit(p.limit)));
+    return {
+      matched_by: ["semantic"] as string[],
+      model,
+      results: rows.map((r) => ({
+        id: r.id,
+        type: r.type,
+        title: r.title,
+        content: r.content,
+        reason: r.reason,
+        evidence: r.evidence,
+        trust: r.trust,
+        supersedes: r.supersedes,
+        valid_from: r.validFrom.toISOString(),
+        similarity: Number(r.similarity),
+      })),
+    };
+  });
+
+// 旧名 export は互換ラッパ (M07c)。
+export const searchMemories = async (p: SearchInput) => runService(searchMemoriesFx(p));
 
 // --- 前提の要約（GET /memory/context, §5.2） ---
-export const buildContext = async (scope: { type: string; id: string }, maxItems: number) => {
-  const constraints = await db.select().from(memories)
-    .where(and(eq(memories.status, "active"), eq(memories.type, "constraint"),
-      eq(memories.scopeType, scope.type), eq(memories.scopeId, scope.id)));
-  const decisions = await db.select().from(memories)
-    .where(and(eq(memories.status, "active"), eq(memories.type, "decision"),
-      eq(memories.scopeType, scope.type), eq(memories.scopeId, scope.id)))
-    .orderBy(sql`valid_from DESC`).limit(maxItems);
-  const chars = [...constraints, ...decisions]
-    .reduce((n, r) => n + r.title.length + r.content.length, 0);
-  return {
-    scope,
-    constraints: constraints.map(memView),
-    decisions: decisions.map(memView),
-    est_tokens: Math.ceil(chars / 2.2),
-  };
-}
+// M07c: Effect プログラム化。
+export const buildContextFx = (scope: { type: string; id: string }, maxItems: number) =>
+  Effect.gen(function* () {
+    const constraints = yield* dbA((d) => d.select().from(memories)
+      .where(and(eq(memories.status, "active"), eq(memories.type, "constraint"),
+        eq(memories.scopeType, scope.type), eq(memories.scopeId, scope.id))));
+    const decisions = yield* dbA((d) => d.select().from(memories)
+      .where(and(eq(memories.status, "active"), eq(memories.type, "decision"),
+        eq(memories.scopeType, scope.type), eq(memories.scopeId, scope.id)))
+      .orderBy(sql`valid_from DESC`).limit(maxItems));
+    const chars = [...constraints, ...decisions]
+      .reduce((n, r) => n + r.title.length + r.content.length, 0);
+    return {
+      scope,
+      constraints: constraints.map(memView),
+      decisions: decisions.map(memView),
+      est_tokens: Math.ceil(chars / 2.2),
+    };
+  });
+
+// 旧名 export は互換ラッパ (M07c)。
+export const buildContext = async (scope: { type: string; id: string }, maxItems: number) =>
+  runService(buildContextFx(scope, maxItems));
 
 // ===== GitHub issue bot (src/bots/github.ts) =====
 
@@ -1136,44 +1278,49 @@ export const handleSlack = async (raw: string) => {
 
 // 忘却: 期限を過ぎたactive記憶を expired へ（§3.4/§12.4）
 // tx内で行ロックを取り直し、並走イベントに取りこぼさない (M02)
-export const ttlSweep = async (): Promise<number> => {
-  const now = new Date();
-  const victims = await db.select().from(memories)
-    .where(and(eq(memories.status, "active"), isNotNull(memories.expiresAt), lt(memories.expiresAt, now)));
-  let expired = 0;
-  await db.transaction(async (tx) => {
-    for (const victim of victims) {
-      const [old] = await tx.select().from(memories)
-        .where(and(eq(memories.id, victim.id), eq(memories.status, "active"))).limit(1)
-        .for("update");
-      if (!old) continue; // 並走で別のイベントが入った。WHERE句で二重sweep防止=冪等
-      assertEvent(old.status, "expire");
-      const rev = await nextRevision(tx, old.id, old.revision);
-      await tx.insert(memoryRevisions).values({
-        memoryId: old.id,
-        revision: rev,
-        snapshot: JSON.parse(JSON.stringify(old)) as object,
-        event: "expire",
-        changedBy: "cron:ttl-sweep",
-        changedAt: now,
-      });
-      await tx.update(memories)
-        .set({ status: "expired", revision: rev, updatedAt: now })
-        .where(eq(memories.id, old.id));
-      expired++;
-    }
+// M07c: Effect プログラム化。掃除窓の時刻は Clock から1点だけ取る。
+export const ttlSweepFx = (): Effect.Effect<number, ServiceDefect, never> =>
+  Effect.gen(function* () {
+    const now = new Date(yield* Clock.currentTimeMillis);
+    const victims = yield* dbA((d) => d.select().from(memories)
+      .where(and(eq(memories.status, "active"), isNotNull(memories.expiresAt), lt(memories.expiresAt, now))));
+    let expired = 0;
+    yield* dbA((d) => d.transaction(async (tx) => {
+      for (const victim of victims) {
+        const [old] = await tx.select().from(memories)
+          .where(and(eq(memories.id, victim.id), eq(memories.status, "active"))).limit(1)
+          .for("update");
+        if (!old) continue; // 並走で別のイベントが入った。WHERE句で二重sweep防止=冪等
+        assertEvent(old.status, "expire");
+        const rev = await nextRevision(tx, old.id, old.revision);
+        await tx.insert(memoryRevisions).values({
+          memoryId: old.id,
+          revision: rev,
+          snapshot: JSON.parse(JSON.stringify(old)) as object,
+          event: "expire",
+          changedBy: "cron:ttl-sweep",
+          changedAt: now,
+        });
+        await tx.update(memories)
+          .set({ status: "expired", revision: rev, updatedAt: now })
+          .where(eq(memories.id, old.id));
+        expired++;
+      }
 
-    // 補助表の清掃 (N-1, 2026-11-23): sweep と同じ窓で回すので別枠cronは要らない。
-    // ratelimits は古い窓(2h)、idempotency_keys は7日、reference_logs は60日で廃棄。
-    await tx.delete(ratelimits)
-      .where(lt(ratelimits.windowStart, new Date(now.getTime() - 2 * 3600_000)));
-    await tx.delete(idempotencyKeys)
-      .where(lt(idempotencyKeys.createdAt, new Date(now.getTime() - 7 * 86400_000)));
-    await tx.delete(referenceLogs)
-      .where(lt(referenceLogs.createdAt, new Date(now.getTime() - 60 * 86400_000)));
+      // 補助表の清掃 (N-1, 2026-11-23): sweep と同じ窓で回すので別枠cronは要らない。
+      // ratelimits は古い窓(2h)、idempotency_keys は7日、reference_logs は60日で廃棄。
+      await tx.delete(ratelimits)
+        .where(lt(ratelimits.windowStart, new Date(now.getTime() - 2 * 3600_000)));
+      await tx.delete(idempotencyKeys)
+        .where(lt(idempotencyKeys.createdAt, new Date(now.getTime() - 7 * 86400_000)));
+      await tx.delete(referenceLogs)
+        .where(lt(referenceLogs.createdAt, new Date(now.getTime() - 60 * 86400_000)));
+    }));
+    return expired;
   });
-  return expired;
-}
+
+// 旧名 export は互換ラッパ (M07c)。test から直接 await されるので契約不変。
+export const ttlSweep = async (): Promise<number> => runService(ttlSweepFx());
 
 // 監査: 直近25時間の revision 履歴を吐き出す。本骨格では Vercel ログへ
 // （外部保管・S3配信はフェーズ3。窓を25hにして多重実行に強くしている）
@@ -1360,7 +1507,7 @@ app.post("/memory", requireWrite, async (c) => {
   if (!rate.allowed) return problem(c, 429, "rate-limit", "write rate exceeded");
 
   // 予行演習 (#5, M05): 保存せずに書込検査だけ通し、結果は 200 で返す。
-  // 「409になるか」を聞く口なので、当たりも外れも結果のうち (409にはしない)。
+  // 「409になるか」を問く口なので、当たりも外れも結果のうち (409にはしない)。
   // 埋め込みを呼ぶので書込の窓は消費する。冪等キャッシュには載せない。
   if (parsed.data.dry_run) {
     try {
@@ -1462,7 +1609,7 @@ app.get("/memory/:id", requireRead, async (c) => {
   return c.json(memView(row));
 });
 
-// --- 履歴 (#1, M05): append-only の行を新しいイベント順で読む ---
+// --- 履歴 (#1, M05): append-only の行を新しいイベント順 (DESC) で読む ---
 // 注: create は仮想イベント 1 (M02採番設計) なので、変化を受けていない
 // 新規記憶の履歴は 0 行から始まる。snapshot は「そのイベントの直前の姿」。
 app.get("/memory/:id/history", requireRead, async (c) => {
