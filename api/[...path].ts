@@ -1516,3 +1516,18 @@ export default async function handler(req: any, res: any): Promise<Response | vo
   let request: Request;
   if (body !== undefined) {
     // @ts-ignore duplex は undici のオプション
+    request = new Request(target, { method, headers, body, duplex: "half" });
+  } else {
+    request = new Request(target, { method, headers });
+  }
+
+  const response = await handleWeb(request);
+  res.statusCode = response.status;
+  response.headers.forEach((v, k) => {
+    if (k.toLowerCase() === "content-encoding") return;
+    res.setHeader(k, v);
+  });
+  res.end(Buffer.from(await response.arrayBuffer()));
+}
+
+export const config = { runtime: "nodejs" };
