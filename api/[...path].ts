@@ -31,6 +31,7 @@ import {
   customType, index, integer, jsonb, pgEnum, pgTable, primaryKey, text, timestamp, uuid,
 } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/postgres-js";
+import { Clock, Effect } from "effect";
 import { createMiddleware } from "hono/factory";
 import { Hono } from "hono";
 import type { Context } from "hono";
@@ -1214,6 +1215,40 @@ app.get("/healthz", async (c) => {
     },
     indexes: (idxRows as unknown as Array<{ indexname: string }>).map((r) => r.indexname),
   });
+});
+
+// ===== M07a canary (Effect 4, 2026-11-23): 全面移行前の実装・bundle化・コールドスタート実測用 =====
+// 目的は3点を本番1発で測ること: (1) vercel NFT が node_modules の effect を bundle
+// するか、(2) module scope 副作用ゼロ (lazy proxy) の性質を effect import が壊さないか、
+// (3) Effect.runPromise の起動コスト。本体移行 (M07c〜M07e) 完了後に削除する。
+
+const effectProbeProgram = Effect.gen(function* () {
+  // Clock (Context.Reference) 経由の時刻。Date.now の直接呼び出しは使わない。
+  const clockMs = yield* Clock.currentTimeMillis;
+  // DB 1発。db は lazy proxy なので初回アクセスは接続初期化も込みで実測になる。
+  const rows = yield* Effect.tryPromise({
+    try: async () => {
+      const r = await db.execute(sql`SELECT 1 AS probe`);
+      return r as unknown as Array<{ probe: number }>;
+    },
+    catch: (cause: unknown) => new Error(
+      `db probe failed: ${cause instanceof Error ? cause.message : String(cause)}`),
+  });
+  return {
+    ok: true,
+    runtime: "effect-4",
+    clock_ms: clockMs,
+    db_probe: rows[0]?.probe === 1 ? "ok" : "unexpected",
+  };
+});
+
+app.get("/healthz/effect-probe", async (c) => {
+  try {
+    const probe = await Effect.runPromise(effectProbeProgram);
+    return c.json(probe);
+  } catch (e) {
+    return problem(c, 500, "effect-canary", e instanceof Error ? e.message : String(e));
+  }
 });
 
 // --- 診断: env変数の「有無」だけ返す(値は返さない)。検収が済んだら削る ---
