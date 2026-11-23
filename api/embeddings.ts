@@ -22,7 +22,7 @@
 
 const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta";
 
-const toGemini1536 = async(key: string, model: string, text: string): Promise<number[]> => {
+const toGemini1536 = async (key: string, model: string, text: string): Promise<number[]> => {
   const r = await fetch(`${GEMINI_BASE}/models/${model}:embedContent`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-goog-api-key": key },

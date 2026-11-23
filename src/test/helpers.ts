@@ -22,7 +22,7 @@ let cached: Auth | null = null;
 // 名前を共有して delete→insert で播種すると、他ファイルの tokens() の
 // delete が使用中の行を一瞬消し、401 になる競合が実測された (M05)。
 // よって名前は RUN (プロセス毎に一意) で分離し、delete は行わない。
-export const tokens = async(): Promise<Auth> => {
+export const tokens = async (): Promise<Auth> => {
   if (cached) return cached;
   const roles: Array<[keyof Auth, "admin" | "write" | "read"]> = [
     ["admin", "admin"],
@@ -44,7 +44,7 @@ export const tokens = async(): Promise<Auth> => {
 }
 
 // 1回限りのテスト専用トークン(レート制限の窓を汚さないため)
-export const freshToken = async(name: string, role: "read" | "write" | "admin"): Promise<string> => {
+export const freshToken = async (name: string, role: "read" | "write" | "admin"): Promise<string> => {
   const secret = "mem-test-" + name + "-" + RUN + "-" + randomBytes(8).toString("hex");
   await db.insert(apiTokens).values({ name: "test-" + name + "-" + RUN, role, tokenHash: hashToken(secret) });
   return secret;
@@ -56,7 +56,7 @@ export type ReqResult = {
   text: string;
 }
 
-export const req = async(
+export const req = async (
   method: string,
   path: string,
   opts: { token?: string; body?: unknown; headers?: Record<string, string> } = {},
@@ -80,7 +80,7 @@ export const req = async(
   return { status: res.status, json, text };
 }
 
-export const closeDb = async(): Promise<void> => {
+export const closeDb = async (): Promise<void> => {
   // serverのdbはlazy proxyで、function値はbindされて返る。postgresのSqlは
   // functionなので $client がbind済みになり end が消える。よって実体の有無は
   // 保証できない閉環なので、ベストエフォートに留め、無ければ Vitest の

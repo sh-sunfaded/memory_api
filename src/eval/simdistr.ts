@@ -25,7 +25,7 @@ import { db, memories } from "../../api/[...path]";
 
 type Row = { id: string; title: string; scopeType: string; scopeId: string; vec: number[] }
 
-const cosine =(a: number[], b: number[]): number => {
+const cosine = (a: number[], b: number[]): number => {
   let dot = 0, na = 0, nb = 0;
   for (let i = 0; i < a.length; i++) {
     dot += a[i] * b[i];
@@ -36,13 +36,13 @@ const cosine =(a: number[], b: number[]): number => {
   return dot / (Math.sqrt(na) * Math.sqrt(nb));
 }
 
-const percentile =(sorted: number[], p: number): number => {
+const percentile = (sorted: number[], p: number): number => {
   if (sorted.length === 0) return 0;
   const idx = Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1);
   return sorted[Math.max(0, idx)];
 }
 
-const main = async() => {
+const main = async () => {
   const outFlag = process.argv.indexOf("--out");
   const outFile = outFlag >= 0 ? process.argv[outFlag + 1] : null;
 
