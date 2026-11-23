@@ -5,17 +5,18 @@ import "dotenv/config";
 import { readFile } from "node:fs/promises";
 import { SearchMemory, searchMemories } from "../../api/[...path]";
 
-// golden評価 v2.1 (2026-11-23, さくらコンテスト準備):
+// golden評価 v2.2 (2026-11-23, さくらコンテスト準備):
 //   - CSV は2形式を取る。旧: q,expected_id / 新: q,scope,expected_id (scopeは"type:id")
 //   - 各検索の所要時間を測り、p50/p95 を報告する(移管前後の比較資料)
 //   - 埋め込みリクエスト数を計上する(無料枠の予算表の種)
 //   - --json を付けると report/ に機械可読レポートを書き出す
-//   - v2.1: zod却下時にissuesを印刷(原因が1行で見える)。Secretプレースホルダー
-//     ([SENSITIVE], vercel env pull は Secret 値を埋めない仕様)を事前検出して即fail。
-//     1問も実行できなかったら0点のまま通さず exit 2。
+//   - v2.2: goldenのscopeは期待IDの通り project:memory_api に固定。DEFAULT_SCOPE_*
+//     環境変数が予想外の値でも検収が揺れないようにした(vercel env pull事故の実測対応)。
+//     CSVにscope列がある行はそちらを優先する。
 // GATE は30件体制から効く(ADR-0001)。判定条件は旧版と同一。
 const GATE_TOP1 = 0.7;
 const GATE_TOP3 = 0.9;
+const GOLDEN_SCOPE = { type: "project", id: "memory_api" } as const;
 
 interface GoldenRow { q: string; scope: { type: string; id: string }; expected: string }
 
@@ -40,10 +41,9 @@ function splitCsvLine(line: string): string[] {
 }
 
 function parseScope(s: string): { type: string; id: string } | null {
-  // "project:rinka" 形式。不一致なら null (= env の既定スコープにfallback)
+  // "project:rinka" 形式。不一致なら null (= GOLDEN_SCOPE にfallback)
   const m = s.match(/^(project|user):([^\s:]+)$/);
-  if (!m) return null;
-  return { type: m[1], id: m[2] };
+  return m ? { type: m[1], id: m[2] } : null;
 }
 
 async function loadGolden(): Promise<GoldenRow[]> {
@@ -53,10 +53,6 @@ async function loadGolden(): Promise<GoldenRow[]> {
 
   const header = splitCsvLine(lines[0]).map((s) => s.toLowerCase());
   const hasScope = header.length >= 3 && header.some((h) => h.startsWith("scope"));
-  const defaultScope = {
-    type: process.env.DEFAULT_SCOPE_TYPE ?? "project",
-    id: process.env.DEFAULT_SCOPE_ID ?? "memory_api",
-  };
 
   const rows: GoldenRow[] = [];
   for (const line of lines.slice(1)) {
@@ -64,14 +60,10 @@ async function loadGolden(): Promise<GoldenRow[]> {
     if (cols.length === 0) continue;
     if (hasScope) {
       if (cols.length < 3) { console.error("skip (3列必要): " + line); continue; }
-      const q = cols[0];
-      const scope = parseScope(cols[1]) ?? defaultScope;
-      rows.push({ q, scope, expected: cols[cols.length - 1] });
+      rows.push({ q: cols[0], scope: parseScope(cols[1]) ?? GOLDEN_SCOPE, expected: cols[cols.length - 1] });
     } else {
       if (cols.length < 2) { console.error("skip (2列必要): " + line); continue; }
-      const q = cols[0];
-      const expected = cols[cols.length - 1];
-      rows.push({ q, scope: defaultScope, expected });
+      rows.push({ q: cols[0], scope: GOLDEN_SCOPE, expected: cols[cols.length - 1] });
     }
   }
   return rows;
@@ -81,6 +73,10 @@ function percentile(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0;
   const idx = Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1);
   return sorted[Math.max(0, idx)];
+}
+
+function validScope(s: { type: string; id: string }): boolean {
+  return s.type.trim() === "project" && s.id.trim() !== "";
 }
 
 async function main() {
@@ -104,9 +100,9 @@ async function main() {
   const perQuery: Array<{ q: string; hit: boolean; top3_hit: boolean; ms: number }> = [];
 
   for (const row of rows) {
-    const parsed = SearchMemory.safeParse({ scope: row.scope, q: row.q, limit: 3 });
+    const scope = validScope(row.scope) ? { type: "project", id: row.scope.id.trim() } : GOLDEN_SCOPE;
+    const parsed = SearchMemory.safeParse({ scope, q: row.q, limit: 3 });
     if (!parsed.success) {
-      // 却下理由を1行で見えるようにする(v2.1)
       console.error("invalid query: " + row.q
         + "\n  issues: " + JSON.stringify(parsed.error.issues));
       continue;

@@ -14,7 +14,7 @@ import { db, memories } from "../../api/[...path]";
 //
 // 使い方:
 //   npm run simdistr                      ... 標準出力にサマリ+上位ペア
-//   npm run simdistr -- --out report/a.json ... JSON을ファイルにも書く
+//   npm run simdistr -- --out report/a.json ... JSONをファイルにも書く
 //
 // 出力するもの:
 //   - 件数・次元の実測
@@ -53,7 +53,6 @@ async function main() {
     scopeId: memories.scopeId,
     embedding: memories.embedding,
     embeddingModel: memories.embeddingModel,
-    status: memories.status,
   }).from(memories)
     .where(and(eq(memories.status, "active")));
 
@@ -130,7 +129,10 @@ async function main() {
   }
 
   if (outFile) {
-    const { writeFileSync } = await import("node:fs");
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    // v2.1: 出力先ディレクトリが無ければ作る(ENOENT対策)
+    const dir = outFile.includes("/") ? outFile.replace(/\/[^/]+$/, "") : "";
+    if (dir !== "") mkdirSync(dir, { recursive: true });
     const report = {
       date: new Date().toISOString(),
       model: rowsRaw.find((r) => r.embeddingModel)?.embeddingModel ?? null,
