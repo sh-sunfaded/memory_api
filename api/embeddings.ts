@@ -4,21 +4,21 @@
 
 // OpenAI互換 /embeddings を Gemini native embedContent へ変換するアダプタ。
 //
-// 为什么要单独拿出这个文件: PostgreSQL的 schema 是 vector(1536) 固定,
-// Gemini (gemini-embedding-001) 的默认输出是3072维度。因此需要
-// outputDimensionality: 1536 的指定,但 server 本体 (api/[...path].ts)
-// 发送的是 OpenAI 型 {model, input} 且不带 dimensions。
-// 所以让 EMBEDDING_BASE_URL 指向 https://<本番host>/api,
-// 由本适配器接收 /api/embeddings 并强制转为1536维度。
+// なぜこのファイルを独立させているか: PostgreSQLのschemaはvector(1536)固定だが、
+// Gemini (gemini-embedding-001) の既定の出力は3072次元。そのため
+// outputDimensionality: 1536 の指定が要るが、server本体 (api/[...path].ts) は
+// OpenAI型 {model, input} を送ってくるだけで dimensions を持たない。
+// よって EMBEDDING_BASE_URL を https://<本番host>/api に向けさせ、
+// このアダプタが /api/embeddings を受けて1536次元へ強制変換する。
 //
-// 构成上的约束 (2026-11 实测):
-// - 相对 import 一切失败 (NFT 只 bundle node_modules) → 完全自包含
-// - api/ 的文件系统路由只抓取单段路径 → 本文件的 /api/embeddings 是单段 ✓
-//   (server本体的 catch-all 是 /api/:path, 静态路由优先, 所以这里不会被拦走)
+// 構成上の制約 (2026-11 実測):
+// - 相対importはすべて失敗する (NFTはnode_modulesしかbundleしない) → 完全自己完結
+// - api/ のファイルシステムルーティングは単一段のパスしか掴まない → 本ファイルの /api/embeddings は単一段 ✓
+//   (server本体のcatch-allが /api/:path なので、静的ルートが優先され、ここが横取りされることは無い)
 //
-// 认证: server 本体的 embed() 会附加 Authorization: Bearer ${EMBEDDING_API_KEY},
-// 因此本适配器只接受带有与 EMBEDDING_API_KEY 完全一致的 Bearer 的调用
-// (= 仅限 server 本体自身使用)。
+// 認証: server本体の embed() は Authorization: Bearer ${EMBEDDING_API_KEY} を付けてくるので、
+// このアダプタは EMBEDDING_API_KEY と完全に一致する Bearer の呼び出しだけを受け付ける
+// (= server本体自身専用)。
 
 const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta";
 
@@ -44,7 +44,7 @@ const toGemini1536 = async (key: string, model: string, text: string): Promise<n
 }
 
 export default async (req: any, res: any) => {
-  // 契约双保险 (2026-11 本番实测: legacy (req, res) 已到达)
+  // 契約の二重安全策 (2026-11 本番実測: legacy (req, res) が実際に届く)
   const isWeb = typeof req?.arrayBuffer === "function" && typeof res?.end !== "function";
   const respond = (status: number, body: unknown) => {
     const payload = JSON.stringify(body);
