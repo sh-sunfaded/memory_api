@@ -2,7 +2,6 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import { randomBytes } from "node:crypto";
-import { eq } from "drizzle-orm";
 import { apiTokens, app, db, hashToken } from "../../api/[...path]";
 
 // テスト用の共通道具 (M01): トークン播種・リクエスト補助・スコープ分離。
@@ -19,6 +18,10 @@ export interface Auth {
 
 let cached: Auth | null = null;
 
+// forks プールは全テストファイルが同じDBを並行で扱う (CI)。
+// 名前を共有して delete→insert で播種すると、他ファイルの tokens() の
+// delete が使用中の行を一瞬消し、401 になる競合が実測された (M05)。
+// よって名前は RUN (プロセス毎に一意) で分離し、delete は行わない。
 export async function tokens(): Promise<Auth> {
   if (cached) return cached;
   const roles: Array<[keyof Auth, "admin" | "write" | "read"]> = [
@@ -26,13 +29,14 @@ export async function tokens(): Promise<Auth> {
     ["writer", "write"],
     ["reader", "read"],
   ];
-  for (const [k] of roles) {
-    await db.delete(apiTokens).where(eq(apiTokens.name, "test-" + k));
-  }
   const out: Record<string, string> = {};
   for (const [k, role] of roles) {
     const secret = "mem-test-" + k + "-" + randomBytes(12).toString("hex");
-    await db.insert(apiTokens).values({ name: "test-" + k, role, tokenHash: hashToken(secret) });
+    await db.insert(apiTokens).values({
+      name: "test-" + RUN + "-" + k,
+      role,
+      tokenHash: hashToken(secret),
+    });
     out[k] = secret;
   }
   cached = out as unknown as Auth;
