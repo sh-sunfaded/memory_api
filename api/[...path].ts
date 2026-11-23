@@ -334,7 +334,7 @@ export async function checkAndIncr(subject: string, limitPerHour: number) {
   return { allowed: count <= limitPerHour, count };
 }
 
-// TODO: 古い窓の掃除は ttl-sweep に任せる（冪等なので積んでも壊れない）
+// 古い窓の掃除は ttl-sweep が担う (N-1, 2026-11-23 実装済み)
 
 // ===== embedding (src/lib/embedding.ts) =====
 
@@ -348,10 +348,12 @@ export async function embed(text: string): Promise<EmbeddingResult> {
   if (!base || !key || !model) {
     throw new Error("EMBEDDING_BASE_URL / EMBEDDING_API_KEY / EMBEDDING_MODEL が未設定");
   }
+  // N-6, 2026-11-23: さくら常駐でも必ず返る窓。既定15秒、envで延長可。
   const res = await fetch(base.replace(/\/+$/, "") + "/embeddings", {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer " + key },
     body: JSON.stringify({ model, input: text.slice(0, 30000) }),
+    signal: AbortSignal.timeout(Number(process.env.EMBEDDING_TIMEOUT_MS ?? "15000")),
   });
   if (!res.ok) {
     throw new Error("embedding failed: HTTP " + res.status);
@@ -494,6 +496,15 @@ export async function createMemory(
     : null;
 
   return db.transaction(async (tx) => {
+    // N-5, 2026-11-23: 明示id指定の重複を本体と同じ409で返す。
+    // これまではinsertの一意制約違反が素の500になっていた。
+    if (input.id) {
+      const [dup] = await tx.select({ id: memories.id }).from(memories)
+        .where(eq(memories.id, input.id)).limit(1);
+      if (dup) {
+        throw new ConflictError("duplicate-id", [], "指定された id は既に存在する");
+      }
+    }
     if (input.supersedes) {
       const [old] = await tx.select().from(memories)
         .where(and(eq(memories.id, input.supersedes), eq(memories.status, "active")))
@@ -870,7 +881,9 @@ export async function handleSlack(raw: string) {
     ];
     return { response_type: "in_channel", blocks };
   } catch (e) {
-    return { response_type: "ephemeral", text: "検索に失敗しました: " + String(e) };
+    // N-4: 例外の中身 (DB接続文字列等) がSlackに露出しないようにログへ。
+    console.error("handleSlack search failed:", e);
+    return { response_type: "ephemeral", text: "検索に失敗しました (内部エラー)" };
   }
 }
 
@@ -882,7 +895,6 @@ export async function ttlSweep(): Promise<number> {
   const now = new Date();
   const victims = await db.select().from(memories)
     .where(and(eq(memories.status, "active"), isNotNull(memories.expiresAt), lt(memories.expiresAt, now)));
-  if (victims.length === 0) return 0;
   let expired = 0;
   await db.transaction(async (tx) => {
     for (const victim of victims) {
@@ -905,6 +917,15 @@ export async function ttlSweep(): Promise<number> {
         .where(eq(memories.id, old.id));
       expired++;
     }
+
+    // 補助表の清掃 (N-1, 2026-11-23): sweep と同じ窓で回すので別枠cronは要らない。
+    // ratelimits は古い窓(2h)、idempotency_keys は7日、reference_logs は60日で廃棄。
+    await tx.delete(ratelimits)
+      .where(lt(ratelimits.windowStart, new Date(now.getTime() - 2 * 3600_000)));
+    await tx.delete(idempotencyKeys)
+      .where(lt(idempotencyKeys.createdAt, new Date(now.getTime() - 7 * 86400_000)));
+    await tx.delete(referenceLogs)
+      .where(lt(referenceLogs.createdAt, new Date(now.getTime() - 60 * 86400_000)));
   });
   return expired;
 }
@@ -957,6 +978,8 @@ function conflictOrError(c: any, e: unknown) {
 }
 
 // 参照ログ（会計層の種）。応答を遅らせないよう waitUntil に載せる
+// N-3, 2026-11-23: 実行文脈外 (batch等) では waitUntil が無いので fire-and-forget になる。
+// 取りこぼしの実測は reference_logs 側との差分で今後拾う。
 function reflog(c: any, kind: string, subject: string, scopeType: string, scopeId: string, query: string | null, resultCount: number) {
   const p = db.insert(referenceLogs).values({
     kind, subject, scopeType, scopeId, query, resultCount,
@@ -1002,6 +1025,9 @@ app.post("/memory", requireWrite, async (c) => {
 // --- 検索（§5.2） ---
 app.post("/memory/search", requireRead, async (c) => {
   const token = c.get("token");
+  // N-2, 2026-11-23: 読み取りにも専用の窓。書込 (RATE_LIMIT_PER_HOUR) とは別枠。
+  const readRate = await checkAndIncr("search:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
   const parsed = SearchMemory.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
   const result = await searchMemories(parsed.data);
@@ -1076,9 +1102,16 @@ app.post("/hooks/github", async (c) => {
   if (!verifyGithubSignature(raw, c.req.header("x-hub-signature-256"))) {
     return c.json({ title: "unauthorized" }, 401);
   }
+  // N-2, 2026-11-23: 署名が正しくても流し込まれる窓を作る。
+  const ghRate = await checkAndIncr("hook:github", Number(process.env.HOOK_RATE_LIMIT_PER_HOUR ?? "60"));
+  if (!ghRate.allowed) return c.json({ title: "rate-limit" }, 429);
   let payload: unknown;
   try { payload = JSON.parse(raw); } catch { return c.json({ title: "bad payload" }, 400); }
-  const out = await handleGithubIssue(payload).catch((e) => ({ ok: false, error: String(e) }));
+  // N-4: 例外の中身は応答に乗せずログに置く。
+  const out = await handleGithubIssue(payload).catch((e) => {
+    console.error("hooks/github unhandled:", e);
+    return { ok: false, error: "internal error" };
+  });
   return c.json(out);
 });
 
@@ -1088,6 +1121,9 @@ app.post("/hooks/slack", async (c) => {
   if (!verifySlackSignature(raw, c.req.header("x-slack-signature"), c.req.header("x-slack-request-timestamp"))) {
     return c.json({ title: "unauthorized" }, 401);
   }
+  // N-2, 2026-11-23: フック共通の窓。
+  const slackRate = await checkAndIncr("hook:slack", Number(process.env.HOOK_RATE_LIMIT_PER_HOUR ?? "60"));
+  if (!slackRate.allowed) return c.json({ title: "rate-limit" }, 429);
   return c.json(await handleSlack(raw));
 });
 
@@ -1138,8 +1174,10 @@ async function handleWeb(request: Request): Promise<Response> {
     }
     return await app.fetch(new Request(target, init));
   } catch (e) {
+    // N-4, 2026-11-23: detail に String(e) を乗せると内部情報が応答に出る。ログへ。
+    console.error("handleWeb unhandled:", e);
     return Response.json(
-      { type: "https://memory.example/errors/internal", title: "internal", detail: String(e) },
+      { type: "https://memory.example/errors/internal", title: "internal", status: 500, detail: null },
       { status: 500 },
     );
   }
