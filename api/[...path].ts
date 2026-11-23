@@ -387,6 +387,50 @@ function snapshot(row: MemoryRow): object {
   return JSON.parse(JSON.stringify(row)) as object;
 }
 
+// --- 状態遷移とリビジョン採番の一元管理 (#33/#34, M02 2026-11-23) ---
+// 変更系の全関数 (correct/supersede/expire/delete) は必ずここを通る。
+// 遷移できるかどうかはこの表だけが正 (一元化 #33)。
+export type MemoryStatusT = (typeof memoryStatus.enumValues)[number];
+
+// イベント → そのイベントを起こしてよい開始ステータス
+export const EVENT_SOURCES: Record<string, readonly MemoryStatusT[]> = {
+  // 訂正と置換は生きている記憶 (active) にだけ
+  correct:   ["active"],
+  supersede: ["active"],
+  expire:    ["active"],
+  // 削除は人間 (admin) の最終手段。生きていた証拠 (snapshot) を残して冥送。
+  delete:    ["active", "superseded", "expired"],
+};
+
+export function assertEvent(current: MemoryStatusT, event: string): void {
+  const ok = EVENT_SOURCES[event];
+  if (!ok) throw new Error("unknown event: " + event);
+  if (!ok.includes(current)) {
+    throw new ConflictError(
+      "invalid-transition", [],
+      `event=${event} は status=${current} からは不許可 (許可: ${ok.join(", ")})`,
+    );
+  }
+}
+
+type DbT = ReturnType<typeof makeDb>;
+type TxT = Parameters<Parameters<DbT["transaction"]>[0]>[0];
+
+// 履歴採番 (#34): 行番号は「その記憶のこれまでの最大revision+1」へ統一。
+// 旧実装は行番号に「イベント時点の本体revision」を使っていたため、本体の
+// revisionを進めないイベント (supersede/expire/delete) が同じ記憶に続くと
+// 主キー (memory_id, revision) が衝突 (23505) して DELETE が 500 になっていた
+// (2026-11-23 バグ1)。これでどの経路でも衝突しない連番になる。
+// 本体は常に採番結果に合わせる。createが仮想イベント1なので、
+// 新規記憶では「本体revision = 履歴行数 + 1」が以後ずっと成り立つ。
+async function nextRevision(tx: TxT, id: string, currentRevision: number): Promise<number> {
+  const res = await tx.execute(sql`
+    SELECT COALESCE(MAX(revision), 0) AS maxrev
+    FROM memory_revisions WHERE memory_id = ${id}`);
+  const maxRev = Number((res as unknown as Array<{ maxrev: number | string }>)[0]?.maxrev ?? 0);
+  return Math.max(maxRev, currentRevision) + 1;
+}
+
 // API応答の姿（embedding は出さない, §5.1）
 export function memView(row: MemoryRow) {
   return {
@@ -433,16 +477,19 @@ export async function createMemory(
     if (input.supersedes) {
       const [old] = await tx.select().from(memories)
         .where(and(eq(memories.id, input.supersedes), eq(memories.status, "active")))
-        .limit(1);
+        .limit(1)
+        .for("update");
       if (!old) {
         throw new ConflictError("supersedes-target-not-active", [], "supersedes 対象が active でない");
       }
+      assertEvent(old.status, "supersede");
+      const rev = await nextRevision(tx, old.id, old.revision);
       await tx.update(memories)
-        .set({ status: "superseded", updatedAt: new Date() })
+        .set({ status: "superseded", revision: rev, updatedAt: new Date() })
         .where(eq(memories.id, old.id));
       await tx.insert(memoryRevisions).values({
         memoryId: old.id,
-        revision: old.revision,
+        revision: rev,
         snapshot: snapshot(old),
         event: "supersede",
         changedBy: createdBy,
@@ -480,12 +527,15 @@ export async function correctMemory(
 ): Promise<MemoryRow> {
   return db.transaction(async (tx) => {
     const [old] = await tx.select().from(memories)
-      .where(and(eq(memories.id, id), eq(memories.status, "active"))).limit(1);
+      .where(and(eq(memories.id, id), eq(memories.status, "active"))).limit(1)
+      .for("update");
     if (!old) throw new ConflictError("target-not-active", [], "対象が active でない");
+    assertEvent(old.status, "correct");
+    const rev = await nextRevision(tx, old.id, old.revision);
 
     await tx.insert(memoryRevisions).values({
       memoryId: old.id,
-      revision: old.revision,
+      revision: rev,
       snapshot: snapshot(old),
       event: "correct",
       changedBy,
@@ -509,29 +559,33 @@ export async function correctMemory(
         : patch.ttl_days === null
           ? null
           : new Date(Date.now() + patch.ttl_days * 86400000),
-      revision: old.revision + 1,
+      revision: rev,
       updatedAt: new Date(),
     }).where(eq(memories.id, id)).returning();
     return row;
   });
 }
 
-// --- 削除: 論理削除 + snapshot（§3.2） ---
+// --- 削除: 論理削除 + snapshot（§3.2）。生きた証拠はどの状態からでも冥送する ---
 export async function deleteMemory(id: string, changedBy: string): Promise<MemoryRow> {
   return db.transaction(async (tx) => {
-    const [old] = await tx.select().from(memories).where(eq(memories.id, id)).limit(1);
+    const [old] = await tx.select().from(memories)
+      .where(eq(memories.id, id)).limit(1)
+      .for("update");
     if (!old) throw new ConflictError("target-missing", [], "対象が無い");
+    assertEvent(old.status, "delete");
+    const rev = await nextRevision(tx, old.id, old.revision);
 
     await tx.insert(memoryRevisions).values({
       memoryId: old.id,
-      revision: old.revision,
+      revision: rev,
       snapshot: snapshot(old),
       event: "delete",
       changedBy,
       changedAt: new Date(),
     });
     const [row] = await tx.update(memories)
-      .set({ status: "deleted", updatedAt: new Date() })
+      .set({ status: "deleted", revision: rev, updatedAt: new Date() })
       .where(eq(memories.id, id)).returning();
     return row;
   });
@@ -762,28 +816,37 @@ export async function handleSlack(raw: string) {
 
 // ===== crons (src/cron/ttl-sweep.ts, src/cron/audit-export.ts) =====
 
-// 忘却: 期限を過ぎたactive記憶を expired へ（§3.4/§12.4。WHERE句で二重sweep防止=冪等）
+// 忘却: 期限を過ぎたactive記憶を expired へ（§3.4/§12.4）
+// tx内で行ロックを取り直し、並走イベントに取りこぼさない (M02)
 export async function ttlSweep(): Promise<number> {
   const now = new Date();
   const victims = await db.select().from(memories)
     .where(and(eq(memories.status, "active"), isNotNull(memories.expiresAt), lt(memories.expiresAt, now)));
   if (victims.length === 0) return 0;
+  let expired = 0;
   await db.transaction(async (tx) => {
-    for (const row of victims) {
+    for (const victim of victims) {
+      const [old] = await tx.select().from(memories)
+        .where(and(eq(memories.id, victim.id), eq(memories.status, "active"))).limit(1)
+        .for("update");
+      if (!old) continue; // 並走で別のイベントが入った。WHERE句で二重sweep防止=冪等
+      assertEvent(old.status, "expire");
+      const rev = await nextRevision(tx, old.id, old.revision);
       await tx.insert(memoryRevisions).values({
-        memoryId: row.id,
-        revision: row.revision,
-        snapshot: JSON.parse(JSON.stringify(row)) as object,
+        memoryId: old.id,
+        revision: rev,
+        snapshot: JSON.parse(JSON.stringify(old)) as object,
         event: "expire",
         changedBy: "cron:ttl-sweep",
         changedAt: now,
       });
       await tx.update(memories)
-        .set({ status: "expired", updatedAt: now })
-        .where(eq(memories.id, row.id));
+        .set({ status: "expired", revision: rev, updatedAt: now })
+        .where(eq(memories.id, old.id));
+      expired++;
     }
   });
-  return victims.length;
+  return expired;
 }
 
 // 監査: 直近25時間の revision 履歴を吐き出す。本骨格では Vercel ログへ
