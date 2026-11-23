@@ -18,7 +18,12 @@ const statements = readFileSync("sql/001_indexes.sql", "utf8")
 
 const sql = postgres(url, { prepare: false });
 for (const stmt of statements) {
-  await sql.unsafe(stmt);
+  try {
+    await sql.unsafe(stmt);
+  } catch (e) {
+    console.error("apply-indexes: statement failed:\n" + stmt.slice(0, 400));
+    throw e;
+  }
 }
 await sql.end();
 console.log("apply-indexes: applied " + statements.length + " statements");

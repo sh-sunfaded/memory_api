@@ -81,7 +81,7 @@ jobs:
             echo '```'
             echo "## db tail"
             echo '```'
-            tail -c 2000 db-output.txt 2>/dev/null || echo "(no output)"
+            tail -c 16000 db-output.txt 2>/dev/null || echo "(no output)"
             echo '```'
             echo "## vitest tail"
             echo '```'
