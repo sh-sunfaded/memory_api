@@ -13,7 +13,11 @@
     "db:studio": "drizzle-kit studio",
     "token": "tsx src/db/token.ts",
     "db:seed": "tsx src/db/seed.ts",
+    "db:dump": "tsx src/db/dump.ts",
     "eval": "tsx src/eval/golden.ts",
+    "eval:json": "tsx src/eval/golden.ts --json",
+    "simdistr": "tsx src/eval/simdistr.ts",
+    "probe": "tsx src/eval/probe.ts",
     "mcp": "tsx src/mcp/export.ts"
   },
   "dependencies": {
