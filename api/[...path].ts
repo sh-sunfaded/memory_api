@@ -434,7 +434,7 @@ export async function similarActives(
       AND scope_type = ${scope.type}
       AND scope_id = ${scope.id}${excludeSql}
     ORDER BY embedding <=> ${vecJson}::vector
-    LIMIT ${k}`);
+    LIMIT ${k}`));
   return (rows as unknown as SimilarCandidate[])
     .filter((r) => Number(r.similarity) >= threshold)
     .map((r) => ({ ...r, similarity: Number(r.similarity) }));
