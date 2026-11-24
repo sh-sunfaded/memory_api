@@ -258,6 +258,19 @@ export const WriteMemory = z.object({
 });
 export type WriteMemoryInput = z.infer<typeof WriteMemory>;
 
+// M7 (2026-11-24 報告書): as_of の暦妥当性。new Date() は 2026-02-30 を
+// 3/2 に正規化してしまうので、成分で実在を検査する。
+export const isValidIsoTimestamp = (s: string): boolean => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?Z$/u.exec(s);
+  if (!m) return false;
+  const [year, month, day, hour, minute, second] =
+    [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])];
+  if (month < 1 || month > 12 || day < 1) return false;
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return day <= daysInMonth && hour <= 23 && minute <= 59 && second <= 59;
+};
+
 export const SearchMemory = z.object({
   scope: Scope,
   q: z.string().min(1).max(2000),
@@ -317,19 +330,6 @@ export const RestoreInput = z.object({
   note: z.string().max(1000).optional(),
 });
 export type RestoreNoteT = z.infer<typeof RestoreInput>;
-
-// M7 (2026-11-24 報告書): as_of の暦妥当性。new Date() は 2026-02-30 を
-// 3/2 に正規化してしまうので、成分で実在を検査する。
-export const isValidIsoTimestamp = (s: string): boolean => {
-  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?Z$/u.exec(s);
-  if (!m) return false;
-  const [year, month, day, hour, minute, second] =
-    [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])];
-  if (month < 1 || month > 12 || day < 1) return false;
-  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
-  return day <= daysInMonth && hour <= 23 && minute <= 59 && second <= 59;
-}
 
 // parseBody: safeParse の薄包装。L9 (第1報) の新契約で 400 の detail は
 // zod の素の issue ではなく {path, message}[] に整えて返す。
