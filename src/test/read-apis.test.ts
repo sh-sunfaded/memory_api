@@ -228,9 +228,13 @@ describe("#4 409 応答の next_actions", () => {
   });
 });
 
-describe("#6 healthz 詳細化", () => {
-  it("件数・埋め込み整合・索引が返る", async () => {
-    const r = await req("GET", "/healthz");
+describe("#6 healthz 詳細化 (M1 で /healthz/detail に分離)", () => {
+  it("件数・埋め込み整合・索引が返る (read トークンで /healthz/detail)", async () => {
+    const t = await tokens();
+    const r = await req("GET", "/healthz/detail", { token: t.reader });
+    const light = await req("GET", "/healthz");
+    expect(light.json?.memories).toBeUndefined();
+    expect(light.json?.indexes).toBeUndefined();
     expect(r.status).toBe(200);
     expect(r.json?.status).toBe("ok");
     expect(r.json?.db).toBe("ok");

@@ -526,7 +526,13 @@ export type SimilarCandidate = {
 const vectorScanOn = async <T>(d: DbT, fn: (tx: TxT) => Promise<T>): Promise<T> => {
   return d.transaction(async (tx) => {
     try {
-      await tx.execute(sql`SET LOCAL hnsw.iterative_scan = strict_order`);
+      // M3 (問題報告書第1報, 2026-11-24): SET の失敗は tx を「中断状態」に
+      // するので JS の catch では取り返しが付かない (= 諦めて近似に戻る、に
+      // ならない)。入れ子 tx (SAVEPOINT) で囲み、失敗時は savepoint だけを
+      // 巻き戻す。成功なら SET LOCAL は外側 tx の終わりまで有効のまま。
+      await tx.transaction(async (sp) => {
+        await sp.execute(sql`SET LOCAL hnsw.iterative_scan = strict_order`);
+      });
     } catch { /* pgvector < 0.8: GUC が無い。近似のまま諦める */ }
     return fn(tx);
   });
@@ -732,6 +738,23 @@ export const createMemoryFx = (
       }
     }
 
+    // M6 (第1報, 2026-11-24): 置換対象は書込先と同じ scope に限る。別 scope の
+    // 記憶を勝手に superseded にできる穴なので、埋め込みの前段で先に落とす。
+    if (input.supersedes) {
+      const supId = input.supersedes;
+      const [target] = yield* dbA((d) => d
+        .select({ id: memories.id, scopeType: memories.scopeType, scopeId: memories.scopeId, title: memories.title })
+        .from(memories)
+        .where(and(eq(memories.id, supId), eq(memories.status, "active")))
+        .limit(1));
+      if (!target) {
+        return yield* Effect.fail(new ConflictError("supersedes-target-not-active", [], "supersedes 対象が active でない"));
+      }
+      if (target.scopeType !== input.scope.type || target.scopeId !== input.scope.id) {
+        return yield* Effect.fail(new ConflictError("supersedes-scope-mismatch", [target], "supersedes 対象が別 scope に属する"));
+      }
+    }
+
     const { embedding, model } = yield* embedA(input.title + "\n" + input.content);
 
     if (!input.confirm && !input.supersedes) {
@@ -765,6 +788,10 @@ export const createMemoryFx = (
           .for("update");
         if (!old) {
           throw new ConflictError("supersedes-target-not-active", [], "supersedes 対象が active でない");
+        }
+        // M6 (第1報, 2026-11-24): 並走で前段を抜けた窓。tx 内でも同じ検査。
+        if (old.scopeType !== input.scope.type || old.scopeId !== input.scope.id) {
+          throw new ConflictError("supersedes-scope-mismatch", [old], "supersedes 対象が別 scope に属する");
         }
         assertEvent(old.status, "supersede");
         const rev = await nextRevision(tx, old.id, old.revision);
@@ -980,18 +1007,69 @@ export const restoreMemoryFx = (
 ): Effect.Effect<MemoryRow, ServiceFail, never> =>
   Effect.gen(function* () {
     const now = new Date(yield* Clock.currentTimeMillis);
+
+    // M2 (第1報, 2026-11-24): 戻す先の現状を tx の外で先に読む
+    // (近傍ガードと再埋め込みの判断に使う)。
+    const [stale] = yield* dbA((d) => d.select().from(memories)
+      .where(eq(memories.id, id)).limit(1));
+    if (!stale) {
+      return yield* Effect.fail(new ConflictError("target-missing", [], "対象が無い"));
+    }
+    if (!EVENT_SOURCES.restore.includes(stale.status)) {
+      return yield* Effect.fail(new ConflictError("invalid-transition", [],
+        `event=restore は status=${stale.status} からは不許可`));
+    }
+
+    // M2: 埋め込みモデルが現行と違う/無い時は作り直す (移管後に旧モデルの
+    // ベクトルのまま戻る事故を消す)。
+    const currentModel = process.env.EMBEDDING_MODEL ?? null;
+    let vec: number[] | null = stale.embedding;
+    let model: string | null = stale.embeddingModel;
+    let reEmbedded = false;
+    if (vec == null || model == null || (currentModel != null && model !== currentModel)) {
+      const re = yield* embedA(stale.title + "\n" + stale.content);
+      vec = re.embedding;
+      model = re.model;
+      reEmbedded = true;
+    }
+    if (vec == null || model == null) {
+      return yield* Effect.fail(new ApiError(500, "internal", "embedding missing"));
+    }
+
+    // M2: 近傍ガード (§5.1)。戻した先に似た active があると二重化するので、
+    // 書く前に落とす。自分自身は active では無いが除外して問わない。
+    const near = yield* dbA((d) => similarActivesOn(
+      d,
+      { type: stale.scopeType, id: stale.scopeId },
+      vec,
+      simThreshold(),
+      5,
+      stale.id,
+    ));
+    if (near.length > 0) {
+      return yield* Effect.fail(new ConflictError("similar-actives", near));
+    }
+
     return yield* dbA((d) => d.transaction(async (tx) => {
       const [old] = await tx.select().from(memories)
         .where(eq(memories.id, id)).limit(1).for("update");
       if (!old) throw new ConflictError("target-missing", [], "対象が無い");
       assertEvent(old.status, "restore");
-      const [sup] = await tx.select({ id: memories.id, title: memories.title })
-        .from(memories)
-        .where(and(eq(memories.supersedes, id), eq(memories.status, "active")))
-        .limit(1);
-      if (sup) {
-        throw new ConflictError("superseder-active", [sup],
-          "置換後継がまだ active。先に後継を delete するか別の道を整えること");
+      // M2: 後継の確認は直接の後継だけでは足りない。A→B→C と置換された
+      // 状態で A を戻すと A と C が二重化するので、置換の連鎖を再帰的に
+      // 辿って active な後継を探す。
+      const chain = await tx.execute(sql`
+        WITH RECURSIVE succ AS (
+          SELECT id FROM memories WHERE supersedes = ${id}
+          UNION ALL
+          SELECT m.id FROM memories m JOIN succ s ON m.supersedes = s.id
+        )
+        SELECT s.id, m.title FROM succ s JOIN memories m ON m.id = s.id
+        WHERE m.status = 'active' LIMIT 1`);
+      const [activeSucc] = chain as unknown as Array<{ id: string; title: string }>;
+      if (activeSucc) {
+        throw new ConflictError("superseder-active", [activeSucc],
+          "置換連鎖のどこかに active な後継が残っている。先にそれを delete するか別の道を整えること");
       }
       const rev = await nextRevision(tx, old.id, old.revision);
       await tx.insert(memoryRevisions).values({
@@ -1002,6 +1080,8 @@ export const restoreMemoryFx = (
         .set({
           status: "active",
           expiresAt: old.type === "todo" ? new Date(now.getTime() + 14 * 86400_000) : null,
+          // M2: 再埋め込みが必要だった時だけベクトルも更新する
+          ...(reEmbedded ? { embedding: vec, embeddingModel: model } : {}),
           revision: rev,
           updatedAt: now,
         })
@@ -1057,11 +1137,17 @@ export const dryRunWriteFx = (
       }
       if (input.supersedes) {
         const targetId = input.supersedes;
-        const [target] = yield* dbA((d) => d.select({ id: memories.id }).from(memories)
+        const [target] = yield* dbA((d) => d
+          .select({ id: memories.id, scopeType: memories.scopeType, scopeId: memories.scopeId, title: memories.title })
+          .from(memories)
           .where(and(eq(memories.id, targetId), eq(memories.status, "active")))
           .limit(1));
         if (!target) {
           yield* Effect.fail(new ConflictError("supersedes-target-not-active", [], "supersedes 対象が active でない"));
+        }
+        // M6 (第1報, 2026-11-24): dry_run も本番と同じ判定を返す。
+        else if (target.scopeType !== input.scope.type || target.scopeId !== input.scope.id) {
+          yield* Effect.fail(new ConflictError("supersedes-scope-mismatch", [target], "supersedes 対象が別 scope に属する"));
         }
       }
       return true;
@@ -1376,7 +1462,10 @@ export const handleSlack = async (raw: string) => {
         };
       }),
     ];
-    return { response_type: "in_channel", blocks };
+    // M5 (第1報, 2026-11-24): 記憶本文が意図せずチャンネル全員に見える
+    // 事故を消す。既定を自分にだけ見える ephemeral にする (response_url への
+    //非同期送信は今後の改善枠)。
+    return { response_type: "ephemeral", blocks };
   } catch (e) {
     // N-4: 例外の中身 (DB接続文字列等) がSlackに露出しないようにログへ。
     console.error("handleSlack search failed:", e);
@@ -1510,6 +1599,11 @@ const nextActionsFor = (subtype: string, candidates: unknown[]): Array<Record<st
         { action: "inspect", description: "置換対象を確認する", request: { method: "GET", path: "/memory/<id>/history" } },
         { action: "reword", description: "supersedes を外して新規として出す", request: { method: "POST", path: "/memory" } },
       ];
+    case "supersedes-scope-mismatch":
+      return [
+        { action: "use-existing", description: "対象の scope に既に存在するなら PATCH で訂正する", request: { method: "PATCH", path: "/memory/<id>" } },
+        { action: "move-scope", description: "対象と同じ scope に内容を変えて書き直す", request: { method: "POST", path: "/memory" } },
+      ];
     case "stale-write":
       return [
         { action: "inspect", description: "他の変更が先に通った。最新の姿を確認して作り直す", request: { method: "GET", path: "/memory/<id>" } },
@@ -1547,9 +1641,17 @@ const reflog = (c: any, kind: string, subject: string, scopeType: string, scopeI
 }
 
 // --- 基礎 ---
+// M1 (第1報, 2026-11-24): /healthz は生存確認だけに落とす。旧実装は1回で
+// 4クエリ走り、件数・埋め込みモデル・索引名が無認証で見えた。中身の診断は
+// read 権限の内側にある /healthz/detail に分離した。
 app.get("/healthz", async (c) => {
   await db.execute(sql`SELECT 1`);
-  // #6 (M05): deploy直後の一発診断。DB中身とenvの整合まで返す。
+  return c.json({ status: "ok", db: "ok" });
+});
+
+// #6 (M05) + M1: deploy直後の一発診断。DB中身とenvの整合まで返すが、
+// read トークンの内側に置く。
+app.get("/healthz/detail", requireRead, async (c) => {
   const statusRows = await db.execute(
     sql`SELECT status, COUNT(*)::int AS n FROM memories GROUP BY status ORDER BY status`);
   const modelRows = await db.execute(
@@ -1701,11 +1803,16 @@ app.get("/memory", requireRead, async (c) => {
   });
   if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
   const q = parsed.data;
+  // M4 (第1報, 2026-11-24): scope を限定しない一覧は status を active 既定に
+  // 限定する (read 権限だけで共有 DB の削除済み本文まで読めるのを防ぐ)。
+  // scope を指定した照会は引き続き全 status を読める。
+  const unscoped = !q.scope_type && !q.scope_id;
   const conds = [
     q.scope_type ? eq(memories.scopeType, q.scope_type) : undefined,
     q.scope_id ? eq(memories.scopeId, q.scope_id) : undefined,
     q.type ? eq(memories.type, q.type) : undefined,
-    q.status ? eq(memories.status, q.status) : undefined,
+    q.status ? eq(memories.status, q.status)
+      : unscoped ? eq(memories.status, "active") : undefined,
   ].filter(Boolean);
   const rows = await db.select().from(memories)
     .where(and(...conds))
@@ -1720,6 +1827,9 @@ app.get("/memory", requireRead, async (c) => {
 // --- 前提の要約（§5.2） ---
 app.get("/memory/context", requireRead, async (c) => {
   const token = c.get("token");
+  // M4 (第1報, 2026-11-24): context も読み取りの窓の内側 (search/list/history と共有)。
+  const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
   const parsed = parseBody(ContextQuery)({
     scope: {
       type: c.req.query("scope_type") ?? process.env.DEFAULT_SCOPE_TYPE ?? "project",
@@ -1737,6 +1847,10 @@ app.get("/memory/context", requireRead, async (c) => {
 app.get("/memory/:id", requireRead, async (c) => {
   // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
   if (!isUuid(c.req.param("id"))) return problem(c, 404, "not-found");
+  // M4 (第1報, 2026-11-24): :id も読み取りの窓の内側 (search/list/history と共有)。
+  const token = c.get("token");
+  const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
   const [row] = await db.select().from(memories)
     .where(eq(memories.id, c.req.param("id"))).limit(1);
   if (!row) return problem(c, 404, "not-found");
