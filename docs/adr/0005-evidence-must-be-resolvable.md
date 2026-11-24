@@ -11,7 +11,7 @@
 ## Decision
 
 - evidence は permalink / URL / チケットID のように後から開ける形だけを認める
-- type=decision は evidence 1件以上を必須とする（zodのsuperRefineで検査）
+- type=decision は evidence 1件以上を必須とする（decode 後の typeRuleIssues で検査。旧 zod superRefine は M07b の Effect Schema 移行で廃止）
 - このリポジトリの決定はこのdocs/adr/ へのURLを根拠に据える
 
 ## Consequences

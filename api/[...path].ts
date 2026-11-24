@@ -17,7 +17,7 @@
 //
 // 構成 (元ファイル順):
 //   schema ← src/db/schema.ts / client ← src/db/index.ts
-//   errors ← src/lib/errors.ts / validators ← src/lib/zod.ts
+//   errors ← src/lib/errors.ts / validators ← src/lib/zod.ts (→ Effect Schema v4, M07b)
 //   auth ← src/lib/auth.ts / ratelimit ← src/lib/ratelimit.ts
 //   embedding ← src/lib/embedding.ts / guard ← src/lib/guard.ts
 //   memories ← src/lib/memories.ts

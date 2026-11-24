@@ -12,8 +12,8 @@ Rails案は運用型として筋が良かったが、Vibe coding なら建設費
 
 - Vercel Pro（maxDuration 900超のbetaは1800で指定、deployment error時は下げる）
 - Neon 無料枠 + pgvector。POOLED接続文字列で prepare:false
-- TypeScript で一本化。Hono（API）+ drizzle（DB）+ zod（入力）
-- zod から MCP の inputSchema を生成する（型の重複を持たない）
+- TypeScript で一本化。Hono（API）+ drizzle（DB）+ Effect Schema（入力）※zod は 2026-11-23 M07b で置換（ADR-0008）
+- Schema から MCP の inputSchema を生成する（型の重複を持たない、ADR-0008）
 
 ## Consequences
 
