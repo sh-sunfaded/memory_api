@@ -31,7 +31,13 @@ jobs:
     env:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/memory_test
     steps:
+      # M15 (問題報告書改訂4, 2026-11-24): 浅い取得 (既定 depth 1) では origin/ci-reports が
+      # 見えず、report step が孤立コミット分岐に入って既存 ci-reports への
+      # push が拒否されていた (拒否は || echo に飲まれて CI は緑のまま)。
+      # 全ブランチを取得して origin/ci-reports を参照可能にする。
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -112,18 +118,17 @@ jobs:
           # L1 (第1報): main のコミットの約半分が ci: report になるのを止める。
           # レポートは ci-reports ブランチの先端に1ファイルずつ足す。
           mv "ci-report/$sha.md" "/tmp/report-$sha.md"
-          if git rev-parse -q --verify origin/ci-reports >/dev/null 2>&1; then
-            git fetch origin ci-reports
-            git checkout -B ci-reports origin/ci-reports
-          else
-            git checkout --orphan ci-reports
-            git rm -rf --cached -q . 2>/dev/null || true
-          fi
+          # M15 (改訂4): fetch-depth: 0 で origin/ci-reports が常に見えるので
+          # 孤立コミット分岐は削除。常に既存 ci-reports の先端に載せる。
+          git fetch origin ci-reports
+          git checkout -B ci-reports origin/ci-reports
           mkdir -p ci-report
           mv "/tmp/report-$sha.md" "ci-report/$sha.md"
           git add ci-report
           git commit -m "ci: report for ${sha:0:7} [skip ci]" || echo "nothing to commit"
-          git push origin HEAD:refs/heads/ci-reports || echo "report push failed (先行コミットの可能性)"
+          # M15 (改訂4): 失敗を握り潰さない。push が落ちればこの step が赤に
+          # なり、report が届いていない事が run の見た目に現れる。
+          git push origin HEAD:refs/heads/ci-reports
 
       - name: verdict
         if: always()
@@ -139,3 +144,4 @@ jobs:
             exit 1
           fi
           echo "CI PASSED"
+

@@ -61,7 +61,8 @@ EMBEDDING_API_KEY=<Geminiキー> EMBEDDING_MODEL=gemini-embedding-001 npm run db
 本番: **https://memoryapi-o9h1.vercel.app** （project: `apps-builder-lab/memory_api-o9h1`）
 
 - **ビルドステップなし**。repoにpushした形のままdeployする（ADR-0007）
-- **deployはGitHub連携のみ**: mainへのpushで自動ビルドされる。CLIで出す場合は Git ビルドの `vercel redeploy <deployment URL>` のみ使う。作業ツリーからの `vercel deploy` は、未pushのコミットと ignore 外の秘密値が同梱される事故 (2026-11-24) により**禁止**
+- **deployはGitHub連携のみ**: mainへのpushで自動ビルドされる。CLIで出す場合は Git ビルドの `vercel redeploy <deployment URL>` のみ使う。作業ツリーからの `vercel deploy` は、未pushのコミットと ignore 外の秘密値が同梱される事故 (2026-11-24) により**禁止**（事故の全容と再発防止は [ADR-0012](docs/adr/0012-deploy-github-integration-only.md)）
+- deploy 同梱物は `.vercelignore`（許可リスト形式）で api/・vercel.json・package.json に限定される（ADR-0012）
 - Environment Variables に `.env.example` の一式を設定（CRON_SECRET も）。Gemini運用時の埋め込み3点:
   - `EMBEDDING_API_KEY` = AI Studio (aistudio.google.com/apikey) で発行したキー（`AIza...`、ASCIIのみ）
   - `EMBEDDING_BASE_URL` = `https://<本番host>/api`（自deploymentのadapter）
@@ -129,26 +130,27 @@ SELECT count(*) FILTER (WHERE result_count=0)::float / count(*) FROM reference_l
 - 個人情報・顧客機密を書かない（ADR-0006）
 - type=constraint はTTL禁止、type=todo はTTL必須（仕様書 §5.1）
 - 削除は admin（人間）のみ。削除しても snapshot は残る
+- read 権限は削除済み（expired/deleted）の記憶も一覧・履歴経由で読める（snapshot 保全が §5.1 の設計である以上 本文の完全秘匿は無い）。read トークンを渡す相手はこの前提で選ぶ（改訂4 M4 の方針）
 
 ## エラー型一覧
 
-エラー応答の `type` はこの一覧を指す（問題報告書第1報 L3、2026-11-24）。機械種は `title`、追加文脈は `detail` に入る。
+エラー応答の `type` はこの一覧を指す（問題報告書第1報 L3、2026-11-24）。機械種の収まる先は status により分かれる: 400/401/404/429/500 では `title`、409 では `subtype` に入る（409 の `title` は固定文言 `similar memories exist`。改訂4 L12 是正）。追加文脈は `detail`。
 
-| status | title (機械種) | 意味 |
+| status | 機械種（収まる先と値） | 意味 |
 | --- | --- | --- |
-| 400 | `validation` | 入力が Schema・規則検査に落ちる |
-| 401 | `unauthorized` | トークンが無い/無効 |
-| 404 | `not-found` | 対象が無い (id の形式が違う場合も同じ扱い) |
-| 409 | `similar-actives` | 0.85超の近似 active 記憶がある (ADR-0004) |
-| 409 | `duplicate-id` | 明示 id の衝突 |
-| 409 | `target-not-active` / `target-missing` | 訂正・削除・復活の対象が active でない / 無い |
-| 409 | `invalid-transition` | status に対して不許可のイベント (仕様書 §3.2) |
-| 409 | `superseder-active` | 置換連鎖のどこかに active な後継が残る |
-| 409 | `supersedes-target-not-active` | 置換対象が active でない |
-| 409 | `supersedes-scope-mismatch` | 置換対象が書込先と別 scope に属する |
-| 409 | `stale-write` | 読み取りの後に他の変更が通った (PATCH 楽観ロック) |
-| 429 | `rate-limit` | 読み取り/書込の窓を超えた |
-| 500 | `internal` / `effect-canary` | 内部エラー (detail には乗せずログへ。N-4) |
+| 400 | `title`: `validation` | 入力が Schema・規則検査に落ちる。`detail` は `{path, message}[]` 形 (M07b の契約更改。旧 zod issue 形とは非互換、ADR-0008) |
+| 401 | `title`: `unauthorized` | トークンが無い/無効 |
+| 404 | `title`: `not-found` | 対象が無い (id の形式が違う場合も同じ扱い) |
+| 409 | `subtype`: `similar-actives` | 0.85超の近似 active 記憶がある (ADR-0004) |
+| 409 | `subtype`: `duplicate-id` | 明示 id の衝突 |
+| 409 | `subtype`: `target-not-active` / `target-missing` | 訂正・削除・復活の対象が active でない / 無い |
+| 409 | `subtype`: `invalid-transition` | status に対して不許可のイベント (仕様書 §3.2) |
+| 409 | `subtype`: `superseder-active` | 置換連鎖のどこかに active な後継が残る |
+| 409 | `subtype`: `supersedes-target-not-active` | 置換対象が active でない |
+| 409 | `subtype`: `supersedes-scope-mismatch` | 置換対象が書込先と別 scope に属する |
+| 409 | `subtype`: `stale-write` | 読み取りの後に他の変更が通った (PATCH 楽観ロック) |
+| 429 | `title`: `rate-limit` | 読み取り/書込の窓を超えた |
+| 500 | `title`: `internal` / `effect-canary` | 内部エラー (detail には乗せずログへ。N-4) |
 
 ## コード規約（lint で強制）
 
