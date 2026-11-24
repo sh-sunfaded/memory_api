@@ -1,6 +1,6 @@
 # ADR-0009: router 素体は effect/http HttpRouter に据える (M07d)
 
-- Status: accepted（2026-11-24）
+- Status: superseded（2026-11-24、ADR-0011）
 - Deciders: 設計対話 (owner), Vibe
 - 関連: ADR-0007 (single-file server), ADR-0008 (Effect Schema + service核)
 

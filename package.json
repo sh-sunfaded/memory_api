@@ -27,6 +27,7 @@
   "dependencies": {
     "drizzle-orm": "^0.38.3",
     "effect": "4.0.0",
+    "hono": "^4.6.14",
     "postgres": "^3.4.5"
   },
   "devDependencies": {

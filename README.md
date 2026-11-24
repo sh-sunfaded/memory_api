@@ -5,13 +5,13 @@ AIのための記憶API。決定・事実・制約・好み・TODOを、根拠�
 
 ```
 [人] → GitHub issueフォーム → 同期bot ┐
-[AI] → MCP/Function Calling ─────────├→ [HTTP API (effect/http)] → [Neon PostgreSQL + pgvector]
+[AI] → MCP/Function Calling ─────────├→ [HTTP API (Hono)] → [Neon PostgreSQL + pgvector]
 [人] → Slack /why（検索口） ──────────┘
 ```
 
 ## 成分
 
-- **API**: TypeScript + effect/http HttpRouter（routing素体, M07d・ADR-0009。入力検査は Effect Schema v4、型は Schema に一本化、ADR-0008）。server本体は `api/[...path].ts` の1ファイル（self-contained、ADR-0007）
+- **API**: TypeScript + Hono（routing素体, ADR-0011。入力検査は Effect Schema v4、型は Schema に一本化、ADR-0008）。server本体は `api/[...path].ts` の1ファイル（self-contained、ADR-0007）
 - **DB**: Neon PostgreSQL + pgvector（drizzle / テーブル: memories, memory_revisions, api_tokens, idempotency_keys, ratelimits, reference_logs）
 - **host**: Vercel（Node Functions, cron 2本: ttl-sweep毎時 / audit-export日次）
 - **書き口**: GitHub issueフォーム（`.github/ISSUE_TEMPLATE/memory.yml`）→ 同期bot（webhook, 片方向 GitHub→API）

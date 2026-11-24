@@ -13,9 +13,9 @@
 //    import だけでは何も起きない (drizzle-kit やトークン発行ツールからも
 //    import されるため、この性質が必須)。
 //  - 末尾に dual-contract (legacy (req,res) / web-standard Request) の
-//    export default を置く。Vercel/hono 由来の handle は不使用
-//    (router 素体は 2026-11-24 M07d で Hono から effect/http HttpRouter に
-//    載せ替えた。ADR-0009)。
+//    export default を置く。hono/vercel の handle は不使用
+//    (router 素体は 2026-11-24 M07d で effect/http HttpRouter に載せ替えたが、
+//     同日の ADR-0011 で Hono に戻した)。
 //
 // 構成 (元ファイル順):
 //   schema ← src/db/schema.ts / client ← src/db/index.ts
@@ -33,8 +33,10 @@ import {
   customType, index, integer, jsonb, pgEnum, pgTable, primaryKey, text, timestamp, uuid,
 } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { Cause, Clock, Context as EffectContext, Effect, Exit, Layer, Option, Schema, SchemaIssue } from "effect";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { Cause, Clock, Context as EffectContext, Effect, Exit, Option, Schema, SchemaIssue } from "effect";
+import { createMiddleware } from "hono/factory";
+import { Hono } from "hono";
+import type { Context } from "hono";
 import postgres from "postgres";
 
 // ===== schema (src/db/schema.ts) =====
@@ -423,9 +425,8 @@ export const parseBody = <S extends Schema.ConstraintDecoder<unknown>>(schema: S
 };
 
 // ===== auth (src/lib/auth.ts) =====
-// M07d (2026-11-24): Hono の middleware はやめ、request から直接読む関数に
-// した。401 の応答形は旧契約と同じ {title:"unauthorized"} 1字段
-// (エラー型一覧)。
+
+export type Env = { Variables: { token: ApiTokenRow } };
 
 export const hashToken = (secret: string): string => {
   return createHash("sha256").update(secret).digest("hex");
@@ -434,13 +435,8 @@ export const hashToken = (secret: string): string => {
 const RANK = { read: 1, write: 2, admin: 3 } as const;
 export type RoleT = keyof typeof RANK;
 
-// HttpServerRequest.headers は effect/http が小文字キーの record に
-// 正規化済み (実測)。大文字小文字を呼び分けずここで正規化する。
-export const headerOf = (request: HttpServerRequest.HttpServerRequest, name: string): string | null =>
-  (request.headers as Record<string, string | undefined>)[name.toLowerCase()] ?? null;
-
-const authByHeader = async (request: HttpServerRequest.HttpServerRequest): Promise<ApiTokenRow | null> => {
-  const h = headerOf(request, "authorization") ?? "";
+const authByHeader = async (c: Context<Env>): Promise<ApiTokenRow | null> => {
+  const h = c.req.header("authorization") ?? "";
   const secret = h.startsWith("Bearer ") ? h.slice(7).trim() : "";
   if (!secret) return null;
   const [row] = await db.select().from(apiTokens)
@@ -448,16 +444,19 @@ const authByHeader = async (request: HttpServerRequest.HttpServerRequest): Promi
   return row ?? null;
 }
 
-// 旧 requireRead/requireWrite/requireAdmin に当たるもの。role が min に
-// 満たない場合は null を返す (呼び出し側は unauthorizedRes を返す)。
-export const tokenWithRole = async (request: HttpServerRequest.HttpServerRequest, min: RoleT): Promise<ApiTokenRow | null> => {
-  const row = await authByHeader(request);
-  if (!row || RANK[row.role] < RANK[min]) return null;
-  return row;
+export const requireRole = (min: RoleT) => {
+  return createMiddleware<Env>(async (c, next) => {
+    const row = await authByHeader(c);
+    if (!row || RANK[row.role] < RANK[min]) {
+      return c.json({ title: "unauthorized" }, 401);
+    }
+    c.set("token", row);
+    await next();
+  });
 }
-
-export const unauthorizedRes = (): HttpServerResponse.HttpServerResponse =>
-  HttpServerResponse.jsonUnsafe({ title: "unauthorized" }, { status: 401 });
+export const requireRead = requireRole("read");
+export const requireWrite = requireRole("write");
+export const requireAdmin = requireRole("admin");
 
 // ===== ratelimit (src/lib/ratelimit.ts) =====
 
@@ -620,7 +619,7 @@ const runService = async <A, E>(program: Effect.Effect<A, E, never>): Promise<A>
 // M07d (2026-11-24): 待ちに Effect 側の天井を置く (既定15s, DB_TIMEOUT_MS)。
 // 窓を超えたら ServiceDefect に持ち帰る (失敗契約は ServiceDefect 1本の
 // まま据える)。遮断しても裏の promise は完走するので postgres の接続は
-// 漏れない (ADR-0009)。
+// 漏れない (M07d・ADR-0009 由来。ADR-0011 で素体を Hono へ戻した後も維持)。
 const dbTimeoutMs = (): number => Number(process.env.DB_TIMEOUT_MS ?? "15000");
 
 const dbA = <A>(f: (d: DbT) => Promise<A>): Effect.Effect<A, ServiceDefect, never> =>
@@ -642,7 +641,7 @@ const dbA = <A>(f: (d: DbT) => Promise<A>): Effect.Effect<A, ServiceDefect, neve
 // TypeError / HTTP 5xx) だけを 150ms 待って 2 回まで再試行する。4xx は
 // 呼び出し側の依拠ミスなので繰り返さない。全体には EMBEDDING_TIMEOUT_MS
 // の天井が掛かる (fetch 内部の AbortSignal とは二重掛かり。N-6 検査は
-// 従来どおり reject する)。
+// 従来どおり reject する)。(ADR-0011 で素体を Hono へ戻した後も維持)
 const embedTimeoutMs = (): number => Number(process.env.EMBEDDING_TIMEOUT_MS ?? "15000");
 
 const transientEmbedFailure = (cause: unknown): boolean =>
@@ -1584,26 +1583,20 @@ export const auditExport = async (): Promise<number> => {
 }
 
 // ===== routes (src/api/app.ts) =====
-// M07d (2026-11-24): Hono を外し、routing 素体は effect 4.0.0 統合の
-// effect/http HttpRouter (find-my-way)。typed HttpApi DSL ではなく生の
-// Route 群を選んだ理由 (ADR-0009):
-//  - 旧 app.request(path, init) の test 契約を webHandler 経由の thin shim
-//    で保存できる (Response を素で持てる)。
-//  - webhook の raw-body (署名検証前の原型) と 204/409 の答え方を
-//    DSL の直交契約に合わせず自分で制御できる。
-//  - db/embed の timeout・retry を Effect 合成で差し込める。
+
+export const app = new Hono<Env>();
 
 // L3 (第1報, 2026-11-24): type には実在しない仮ドメイン (memory.example) を
 // 返さず、README のエラー型一覧を指すidentifier URL を返す。機械種は title。
 const ERRORS_DOC_URL = "https://github.com/sh-sunfaded/memory_api/blob/main/README.md#エラー型一覧";
 
-const problem = (status: number, type: string, detail?: unknown) => {
-  return HttpServerResponse.jsonUnsafe({
+const problem = (c: any, status: number, type: string, detail?: unknown) => {
+  return c.json({
     type: ERRORS_DOC_URL,
     title: type,
     status,
     detail: detail ?? null,
-  }, { status });
+  }, status);
 }
 
 // H5 (第1報, 2026-11-24): :id 系の全経路で UUID 形式を先に検査する。
@@ -1650,7 +1643,7 @@ const nextActionsFor = (subtype: string, candidates: unknown[]): Array<Record<st
       ];
     case "supersedes-target-not-active":
       return [
-        { action: "inspect", description: "置換対象を確認する", request: { method: "GET", path: "/memory/<id>" } },
+        { action: "inspect", description: "置換対象を確認する", request: { method: "GET", path: "/memory/<id>/history" } },
         { action: "reword", description: "supersedes を外して新規として出す", request: { method: "POST", path: "/memory" } },
       ];
     case "supersedes-scope-mismatch":
@@ -1667,11 +1660,9 @@ const nextActionsFor = (subtype: string, candidates: unknown[]): Array<Record<st
   }
 }
 
-// 旧 app.onError (M07d で wrapper h 内蔵): Conflict/ApiError は先の型付き
-// 応答に、それ以外はログに置いて 500 に束ねる (N-4)。
-const conflictOrError = (e: unknown): HttpServerResponse.HttpServerResponse => {
+const conflictOrError = (c: any, e: unknown) => {
   if (e instanceof ConflictError) {
-    return HttpServerResponse.jsonUnsafe({
+    return c.json({
       type: ERRORS_DOC_URL,
       title: "similar memories exist",
       status: 409,
@@ -1679,63 +1670,61 @@ const conflictOrError = (e: unknown): HttpServerResponse.HttpServerResponse => {
       subtype: e.subtype,
       candidates: e.candidates,
       next_actions: nextActionsFor(e.subtype, e.candidates),
-    }, { status: 409 });
+    }, 409);
   }
-  if (e instanceof ApiError) return problem(e.status, e.type, String(e.message));
+  if (e instanceof ApiError) return problem(c, e.status, e.type, String(e.message));
   console.error("unhandled:", e);
-  return problem(500, "internal");
+  return problem(c, 500, "internal");
 }
 
-// 参照ログ（会計層の種）。応答を遅らせないよう fire-and-forget で流す。
-// N-3, 2026-11-23: Vercel executionCtx (waitUntil) は Hono 経由でしか取れ
-// ないため、M07d 以降は常に fire-and-forget 1本。取りこぼしの実測は
-// reference_logs 側との差分で今後拾う (ADR-0009)。
-const reflog = (kind: string, subject: string, scopeType: string, scopeId: string, query: string | null, resultCount: number) => {
-  void db.insert(referenceLogs).values({
+// 参照ログ（会計層の種）。応答を遅らせないよう waitUntil に載せる
+// N-3, 2026-11-23: 実行文脈外 (batch等) では waitUntil が無いので fire-and-forget になる。
+// 取りこぼしの実測は reference_logs 側との差分で今後拾う。
+const reflog = (c: any, kind: string, subject: string, scopeType: string, scopeId: string, query: string | null, resultCount: number) => {
+  const p = db.insert(referenceLogs).values({
     kind, subject, scopeType, scopeId, query, resultCount,
   }).then(() => {}, () => {});
+  try { c.executionCtx.waitUntil(p); } catch { /* vercel dev 外では握り潰す */ }
 }
 
-// request 補助 (旧 c.req.*)。request.url は host 除去済みの path+search
-// (effect/http が正規化済み)。query は URLSearchParams から素直に読む。
-const queryOf = (request: HttpServerRequest.HttpServerRequest, key: string): string | null =>
-  new URL(request.url, "http://localhost").searchParams.get(key);
+// --- 基礎 ---
+// M1 (第1報, 2026-11-24): /healthz は生存確認だけに落とす。旧実装は1回で
+// 4クエリ走り、件数・埋め込みモデル・索引名が無認証で見えた。中身の診断は
+// read 権限の内側にある /healthz/detail に分離した。
+app.get("/healthz", async (c) => {
+  await db.execute(sql`SELECT 1`);
+  return c.json({ status: "ok", db: "ok" });
+});
 
-// body は Effect で渡ってくるので1回だけ読む。JSON 破損時は従来どおり
-// fallback 値に落ちる (旧 c.req.json().catch(() => fallback))。
-const jsonBodyOr = async (request: HttpServerRequest.HttpServerRequest, fallback: unknown): Promise<unknown> => {
-  // body 読み取り自体の失敗も fallback に落とす (旧 .catch((_) => fallback))。
-  const text = await Effect.runPromise(request.text).catch(() => "");
-  try {
-    return JSON.parse(text);
-  } catch {
-    return fallback;
+// #6 (M05) + M1: deploy直後の一発診断。DB中身とenvの整合まで返すが、
+// read トークンの内側に置く。
+app.get("/healthz/detail", requireRead, async (c) => {
+  const statusRows = await db.execute(
+    sql`SELECT status, COUNT(*)::int AS n FROM memories GROUP BY status ORDER BY status`);
+  const modelRows = await db.execute(
+    sql`SELECT DISTINCT embedding_model FROM memories WHERE embedding_model IS NOT NULL`);
+  const idxRows = await db.execute(
+    sql`SELECT indexname FROM pg_indexes WHERE tablename = 'memories' ORDER BY indexname`);
+  const envModel = process.env.EMBEDDING_MODEL ?? null;
+  const dbModels = (modelRows as unknown as Array<{ embedding_model: string }>)
+    .map((r) => r.embedding_model);
+  const counts: Record<string, number> = {};
+  for (const r of statusRows as unknown as Array<{ status: string; n: number }>) {
+    counts[r.status] = Number(r.n);
   }
-}
-
-const jsonResponse = (body: unknown, status?: number): HttpServerResponse.HttpServerResponse =>
-  HttpServerResponse.jsonUnsafe(body, status === undefined ? undefined : { status });
-
-// 旧 c.body(null, 204)。旧契約は空 body の 204 だった。
-const noContent = (): HttpServerResponse.HttpServerResponse => HttpServerResponse.empty();
-
-// route handler の wrapper: path params を Effect から受け取り、本体は
-// promise で書ける旧形のまま。promise の reject は conflictOrError に束ねる
-// (= 旧 app.onError と同じ契約)。
-type RouteBody = (request: HttpServerRequest.HttpServerRequest, params: Readonly<Record<string, string | undefined>>) => Promise<HttpServerResponse.HttpServerResponse>;
-
-const h = (fn: RouteBody) =>
-  (request: HttpServerRequest.HttpServerRequest) =>
-    Effect.gen(function* () {
-      const params = yield* HttpRouter.params;
-      return yield* Effect.tryPromise({
-        try: () => fn(request, params),
-        catch: (cause) => new ServiceDefect(cause),
-      });
-    }).pipe(
-      Effect.catch((e) =>
-        Effect.sync(() => conflictOrError(e instanceof ServiceDefect ? e.cause : e))),
-    );
+  return c.json({
+    status: "ok",
+    db: "ok",
+    memories: counts,
+    embedding: {
+      env_model: envModel,
+      models_in_db: dbModels,
+      // DBに残る埋め込みが全て現行envのモデルと一致しているか (混在の検知)
+      consistent: envModel != null && dbModels.every((m) => m === envModel),
+    },
+    indexes: (idxRows as unknown as Array<{ indexname: string }>).map((r) => r.indexname),
+  });
+});
 
 // ===== M07a canary (Effect 4, 2026-11-23): 全面移行前の実装・bundle化・コールドスタート実測用 =====
 // 目的は3点を本番1発で測ること: (1) vercel NFT が node_modules の effect を bundle
@@ -1763,387 +1752,291 @@ const effectProbeProgram = Effect.gen(function* () {
   };
 });
 
-// M07d: Hono の app.get(...) 積みを HttpRouter.route(...) の配列に置換えた。
-// 中身 (権限・窓・規則) は各行の移行前コメントのとおり不変。
-const routes = [
-  // --- 基礎 ---
-  // M1 (第1報, 2026-11-24): /healthz は生存確認だけに落とす。旧実装は1回で
-  // 4クエリ走り、件数・埋め込みモデル・索引名が無認証で見えた。中身の診断は
-  // read 権限の内側にある /healthz/detail に分離した。
-  HttpRouter.route("GET", "/healthz", h(async () => {
-    await db.execute(sql`SELECT 1`);
-    return jsonResponse({ status: "ok", db: "ok" });
-  })),
+// 2026-11-24 (報告書M8): 無認証で db に触り、例外文面を detail に載せる形は
+// N-4 (例外の中身を応答に出さない) と衝突するため、read認証と固定文言に直した。
+app.get("/healthz/effect-probe", requireRead, async (c) => {
+  try {
+    const probe = await Effect.runPromise(effectProbeProgram);
+    return c.json(probe);
+  } catch (e) {
+    console.error("effect-probe db error:", e);
+    return problem(c, 500, "effect-canary", "db probe failed (see logs)");
+  }
+});
 
-  // #6 (M05) + M1: deploy直後の一発診断。DB中身とenvの整合まで返すが、
-  // read トークンの内側に置く。
-  HttpRouter.route("GET", "/healthz/detail", h(async (request) => {
-    const token = await tokenWithRole(request, "read");
-    if (!token) return unauthorizedRes();
-    const statusRows = await db.execute(
-      sql`SELECT status, COUNT(*)::int AS n FROM memories GROUP BY status ORDER BY status`);
-    const modelRows = await db.execute(
-      sql`SELECT DISTINCT embedding_model FROM memories WHERE embedding_model IS NOT NULL`);
-    const idxRows = await db.execute(
-      sql`SELECT indexname FROM pg_indexes WHERE tablename = 'memories' ORDER BY indexname`);
-    const envModel = process.env.EMBEDDING_MODEL ?? null;
-    const dbModels = (modelRows as unknown as Array<{ embedding_model: string }>)
-      .map((r) => r.embedding_model);
-    const counts: Record<string, number> = {};
-    for (const r of statusRows as unknown as Array<{ status: string; n: number }>) {
-      counts[r.status] = Number(r.n);
-    }
-    return jsonResponse({
-      status: "ok",
-      db: "ok",
-      memories: counts,
-      embedding: {
-        env_model: envModel,
-        models_in_db: dbModels,
-        // DBに残る埋め込みが全て現行envのモデルと一致しているか (混在の検知)
-        consistent: envModel != null && dbModels.every((m) => m === envModel),
-      },
-      indexes: (idxRows as unknown as Array<{ indexname: string }>).map((r) => r.indexname),
-    });
-  })),
+app.onError((e, c) => conflictOrError(c, c.error ?? e));
 
-  // 2026-11-24 (報告書M8): 無認証で db に触り、例外文面を detail に載せる形は
-  // N-4 (例外の中身を応答に出さない) と衝突するため、read認証と固定文言に直した。
-  HttpRouter.route("GET", "/healthz/effect-probe", h(async (request) => {
-    const token = await tokenWithRole(request, "read");
-    if (!token) return unauthorizedRes();
+// --- 書込（§5.1: 409摩擦 / 冪等 / レート制限） ---
+app.post("/memory", requireWrite, async (c) => {
+  const token = c.get("token");
+  const parsed = parseBody(WriteMemory)(await c.req.json().catch(() => null));
+  if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
+  const rules = writeRuleIssues(parsed.data);
+  if (rules.length > 0) return problem(c, 400, "validation", rules);
+  const rate = await checkAndIncr(token.name, Number(process.env.RATE_LIMIT_PER_HOUR ?? "60"));
+  if (!rate.allowed) return problem(c, 429, "rate-limit", "write rate exceeded");
+
+  // 予行演習 (#5, M05): 保存せずに書込検査だけ通し、結果は 200 で返す。
+  // 「409になるか」を問く口なので、当たりも外れも結果のうち (409にはしない)。
+  // 埋め込みを呼ぶので書込の窓は消費する。冪等キャッシュには載せない。
+  if (parsed.data.dry_run) {
     try {
-      const probe = await Effect.runPromise(effectProbeProgram);
-      return jsonResponse(probe);
+      const dr = await dryRunWrite(parsed.data);
+      reflog(c, "dry_run", token.name, parsed.data.scope.type, parsed.data.scope.id, parsed.data.title, 0);
+      return c.json({
+        dry_run: true,
+        ...dr,
+        next_actions: dr.would_conflict ? nextActionsFor(dr.subtype ?? "", dr.candidates) : [],
+      });
     } catch (e) {
-      console.error("effect-probe db error:", e);
-      return problem(500, "effect-canary", "db probe failed (see logs)");
+      return conflictOrError(c, e);
     }
-  })),
+  }
 
-  // --- 書込（§5.1: 409摩擦 / 冪等 / レート制限） ---
-  HttpRouter.route("POST", "/memory", h(async (request) => {
-    const token = await tokenWithRole(request, "write");
-    if (!token) return unauthorizedRes();
-    const parsed = parseBody(WriteMemory)(await jsonBodyOr(request, null));
-    if (!parsed.success) return problem(400, "validation", parsed.error.issues);
-    const rules = writeRuleIssues(parsed.data);
-    if (rules.length > 0) return problem(400, "validation", rules);
-    const rate = await checkAndIncr(token.name, Number(process.env.RATE_LIMIT_PER_HOUR ?? "60"));
-    if (!rate.allowed) return problem(429, "rate-limit", "write rate exceeded");
+  // H3 (第1報, 2026-11-24): キーは「token名#受領値」に scoped する
+  // (旧実装は生値だったので、他人の token で Read するだけで他人の書込
+  // 応答が覗けた)。再送の fast-path は従来どおり照会で返す。
+  const idemRaw = c.req.header("idempotency-key");
+  const idem = idemRaw ? token.name + "#" + idemRaw : null;
+  if (idem) {
+    const [cached] = await db.select().from(idempotencyKeys)
+      .where(eq(idempotencyKeys.key, idem)).limit(1);
+    if (cached) return c.json(cached.response, 201);
+  }
 
-    // 予行演習 (#5, M05): 保存せずに書込検査だけ通し、結果は 200 で返す。
-    // 「409になるか」を問く口なので、当たりも外れも結果のうち (409にはしない)。
-    // 埋め込みを呼ぶので書込の窓は消費する。冪等キャッシュには載せない。
-    if (parsed.data.dry_run) {
-      try {
-        const dr = await dryRunWrite(parsed.data);
-        reflog("dry_run", token.name, parsed.data.scope.type, parsed.data.scope.id, parsed.data.title, 0);
-        return jsonResponse({
-          dry_run: true,
-          ...dr,
-          next_actions: dr.would_conflict ? nextActionsFor(dr.subtype ?? "", dr.candidates) : [],
-        });
-      } catch (e) {
-        return conflictOrError(e);
-      }
+  try {
+    const row = await createMemory(parsed.data, "token:" + token.name, "provisional", idem ?? undefined);
+    reflog(c, "write", token.name, row.scopeType, row.scopeId, parsed.data.title, 1);
+    return c.json(memView(row), 201);
+  } catch (e) {
+    if (e instanceof IdemReplay) {
+      // 同 tx 内の先着 (並走) : 記憶の作成は巻き戻っている。保存済み応答で応える。
+      if (e.response == null) return problem(c, 500, "internal");
+      return c.json(e.response, 201);
     }
+    return conflictOrError(c, e);
+  }
+});
 
-    // H3 (第1報, 2026-11-24): キーは「token名#受領値」に scoped する
-    // (旧実装は生値だったので、他人の token で Read するだけで他人の書込
-    // 応答が覗けた)。再送の fast-path は従来どおり照会で返す。
-    const idemRaw = headerOf(request, "idempotency-key");
-    const idem = idemRaw ? token.name + "#" + idemRaw : null;
-    if (idem) {
-      const [cached] = await db.select().from(idempotencyKeys)
-        .where(eq(idempotencyKeys.key, idem)).limit(1);
-      if (cached) return jsonResponse(cached.response, 201);
-    }
+// --- 検索（§5.2） ---
+app.post("/memory/search", requireRead, async (c) => {
+  const token = c.get("token");
+  // N-2 (M04): 読み取りの窓。書込 (RATE_LIMIT_PER_HOUR) とは別枠。
+  // M05: 窓は検索・一覧・履歴の読み全口で共有する (subject: read:<token>)。
+  const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
+  const parsed = parseBody(SearchMemory)(await c.req.json().catch(() => null));
+  if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
+  const result = await searchMemories(parsed.data);
+  reflog(c, "search", token.name, parsed.data.scope.type, parsed.data.scope.id, parsed.data.q, result.results.length);
+  return c.json(result);
+});
 
-    try {
-      const row = await createMemory(parsed.data, "token:" + token.name, "provisional", idem ?? undefined);
-      reflog("write", token.name, row.scopeType, row.scopeId, parsed.data.title, 1);
-      return jsonResponse(memView(row), 201);
-    } catch (e) {
-      if (e instanceof IdemReplay) {
-        // 同 tx 内の先着 (並走) : 記憶の作成は巻き戻っている。保存済み応答で応える。
-        if (e.response == null) return problem(500, "internal");
-        return jsonResponse(e.response, 201);
-      }
-      return conflictOrError(e);
-    }
-  })),
+// --- 一覧 (#3, M05): scope/type/status 絞り込み + ページ送り ---
+app.get("/memory", requireRead, async (c) => {
+  const token = c.get("token");
+  const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
+  const parsed = parseBody(ListQuery)({
+    scope_type: c.req.query("scope_type") || undefined,
+    scope_id: c.req.query("scope_id") || undefined,
+    type: c.req.query("type") || undefined,
+    status: c.req.query("status") || undefined,
+    limit: Number(c.req.query("limit") ?? 20),
+    offset: Number(c.req.query("offset") ?? 0),
+  });
+  if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
+  const q = parsed.data;
+  // M4 (第1報, 2026-11-24): scope を限定しない一覧は status を active 既定に
+  // 限定する (read 権限だけで共有 DB の削除済み本文まで読めるのを防ぐ)。
+  // scope を指定した照会は引き続き全 status を読める。
+  const unscoped = !q.scope_type && !q.scope_id;
+  const conds = [
+    q.scope_type ? eq(memories.scopeType, q.scope_type) : undefined,
+    q.scope_id ? eq(memories.scopeId, q.scope_id) : undefined,
+    q.type ? eq(memories.type, q.type) : undefined,
+    q.status ? eq(memories.status, q.status)
+      : unscoped ? eq(memories.status, "active") : undefined,
+  ].filter(Boolean);
+  const rows = await db.select().from(memories)
+    .where(and(...conds))
+    .orderBy(desc(memories.updatedAt), desc(memories.createdAt))
+    .limit(q.limit).offset(q.offset);
+  const [counted] = await db.select({ n: sql<number>`count(*)::int` })
+    .from(memories).where(and(...conds));
+  reflog(c, "list", token.name, q.scope_type ?? "", q.scope_id ?? "", null, rows.length);
+  return c.json({ items: rows.map(memView), total: Number(counted.n), limit: q.limit, offset: q.offset });
+});
 
-  // --- 検索（§5.2） ---
-  HttpRouter.route("POST", "/memory/search", h(async (request) => {
-    const token = await tokenWithRole(request, "read");
-    if (!token) return unauthorizedRes();
-    // N-2 (M04): 読み取りの窓。書込 (RATE_LIMIT_PER_HOUR) とは別枠。
-    // M05: 窓は検索・一覧・履歴の読み全口で共有する (subject: read:<token>)。
-    const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
-    if (!readRate.allowed) return problem(429, "rate-limit", "read rate limit exceeded");
-    const parsed = parseBody(SearchMemory)(await jsonBodyOr(request, null));
-    if (!parsed.success) return problem(400, "validation", parsed.error.issues);
-    const result = await searchMemories(parsed.data);
-    reflog("search", token.name, parsed.data.scope.type, parsed.data.scope.id, parsed.data.q, result.results.length);
-    return jsonResponse(result);
-  })),
+// --- 前提の要約（§5.2） ---
+app.get("/memory/context", requireRead, async (c) => {
+  const token = c.get("token");
+  // M4 (第1報, 2026-11-24): context も読み取りの窓の内側 (search/list/history と共有)。
+  const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
+  const parsed = parseBody(ContextQuery)({
+    scope: {
+      type: c.req.query("scope_type") ?? process.env.DEFAULT_SCOPE_TYPE ?? "project",
+      id: c.req.query("scope_id") ?? process.env.DEFAULT_SCOPE_ID ?? "memory_api",
+    },
+    max_items: Number(c.req.query("max_items") ?? 20),
+  });
+  if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
+  const ctx = await buildContext(parsed.data.scope, parsed.data.max_items);
+  reflog(c, "context", token.name, parsed.data.scope.type, parsed.data.scope.id, null,
+    ctx.constraints.length + ctx.decisions.length);
+  return c.json(ctx);
+});
 
-  // --- 一覧 (#3, M05): scope/type/status 絞り込み + ページ送り ---
-  HttpRouter.route("GET", "/memory", h(async (request) => {
-    const token = await tokenWithRole(request, "read");
-    if (!token) return unauthorizedRes();
-    const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
-    if (!readRate.allowed) return problem(429, "rate-limit", "read rate limit exceeded");
-    const parsed = parseBody(ListQuery)({
-      scope_type: queryOf(request, "scope_type") || undefined,
-      scope_id: queryOf(request, "scope_id") || undefined,
-      type: queryOf(request, "type") || undefined,
-      status: queryOf(request, "status") || undefined,
-      limit: Number(queryOf(request, "limit") ?? 20),
-      offset: Number(queryOf(request, "offset") ?? 0),
-    });
-    if (!parsed.success) return problem(400, "validation", parsed.error.issues);
-    const q = parsed.data;
-    // M4 (第1報, 2026-11-24): scope を限定しない一覧は status を active 既定に
-    // 限定する (read 権限だけで共有 DB の削除済み本文まで読めるのを防ぐ)。
-    // scope を指定した照会は引き続き全 status を読める。
-    const unscoped = !q.scope_type && !q.scope_id;
-    const conds = [
-      q.scope_type ? eq(memories.scopeType, q.scope_type) : undefined,
-      q.scope_id ? eq(memories.scopeId, q.scope_id) : undefined,
-      q.type ? eq(memories.type, q.type) : undefined,
-      q.status ? eq(memories.status, q.status)
-        : unscoped ? eq(memories.status, "active") : undefined,
-    ].filter(Boolean);
-    const rows = await db.select().from(memories)
-      .where(and(...conds))
-      .orderBy(desc(memories.updatedAt), desc(memories.createdAt))
-      .limit(q.limit).offset(q.offset);
-    const [counted] = await db.select({ n: sql<number>`count(*)::int` })
-      .from(memories).where(and(...conds));
-    reflog("list", token.name, q.scope_type ?? "", q.scope_id ?? "", null, rows.length);
-    return jsonResponse({ items: rows.map(memView), total: Number(counted.n), limit: q.limit, offset: q.offset });
-  })),
+app.get("/memory/:id", requireRead, async (c) => {
+  // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
+  if (!isUuid(c.req.param("id"))) return problem(c, 404, "not-found");
+  // M4 (第1報, 2026-11-24): :id も読み取りの窓の内側 (search/list/history と共有)。
+  const token = c.get("token");
+  const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
+  const [row] = await db.select().from(memories)
+    .where(eq(memories.id, c.req.param("id"))).limit(1);
+  if (!row) return problem(c, 404, "not-found");
+  return c.json(memView(row));
+});
 
-  // --- 前提の要約（§5.2） ---
-  HttpRouter.route("GET", "/memory/context", h(async (request) => {
-    const token = await tokenWithRole(request, "read");
-    if (!token) return unauthorizedRes();
-    // M4 (第1報, 2026-11-24): context も読み取りの窓の内側 (search/list/history と共有)。
-    const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
-    if (!readRate.allowed) return problem(429, "rate-limit", "read rate limit exceeded");
-    const parsed = parseBody(ContextQuery)({
-      scope: {
-        type: queryOf(request, "scope_type") ?? process.env.DEFAULT_SCOPE_TYPE ?? "project",
-        id: queryOf(request, "scope_id") ?? process.env.DEFAULT_SCOPE_ID ?? "memory_api",
-      },
-      max_items: Number(queryOf(request, "max_items") ?? 20),
-    });
-    if (!parsed.success) return problem(400, "validation", parsed.error.issues);
-    const ctx = await buildContext(parsed.data.scope, parsed.data.max_items);
-    reflog("context", token.name, parsed.data.scope.type, parsed.data.scope.id, null,
-      ctx.constraints.length + ctx.decisions.length);
-    return jsonResponse(ctx);
-  })),
+// --- 履歴 (#1, M05): append-only の行を新しいイベント順 (DESC) で読む ---
+// 注: create は仮想イベント 1 (M02採番設計) なので、変化を受けていない
+// 新規記憶の履歴は 0 行から始まる。snapshot は「そのイベントの直前の姿」。
+app.get("/memory/:id/history", requireRead, async (c) => {
+  // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
+  if (!isUuid(c.req.param("id"))) return problem(c, 404, "not-found");
+  const token = c.get("token");
+  const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
+  const parsed = parseBody(HistoryQuery)({
+    limit: Number(c.req.query("limit") ?? 50),
+    offset: Number(c.req.query("offset") ?? 0),
+  });
+  if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
+  const id = c.req.param("id");
+  const [row] = await db.select().from(memories).where(eq(memories.id, id)).limit(1);
+  if (!row) return problem(c, 404, "not-found");
+  const revs = await db.select().from(memoryRevisions)
+    .where(eq(memoryRevisions.memoryId, id))
+    .orderBy(desc(memoryRevisions.revision))
+    .limit(parsed.data.limit).offset(parsed.data.offset);
+  const [counted] = await db.select({ n: sql<number>`count(*)::int` })
+    .from(memoryRevisions).where(eq(memoryRevisions.memoryId, id));
+  reflog(c, "history", token.name, row.scopeType, row.scopeId, null, revs.length);
+  return c.json({
+    id: row.id,
+    title: row.title,
+    status: row.status,
+    revision: row.revision,
+    total: Number(counted.n),
+    limit: parsed.data.limit,
+    offset: parsed.data.offset,
+    revisions: revs.map((r) => {
+      // snapshot から埋め込み (1536次元) だけは応答に乗せない
+      const snap = { ...(r.snapshot as Record<string, unknown>) };
+      delete snap.embedding;
+      return {
+        revision: r.revision,
+        event: r.event,
+        changed_by: r.changedBy,
+        changed_at: r.changedAt.toISOString(),
+        note: r.note,
+        snapshot: snap,
+      };
+    }),
+  });
+});
 
-  HttpRouter.route("GET", "/memory/:id", h(async (request, params) => {
-    const pid = params["id"] ?? "";
-    // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
-    if (!isUuid(pid)) return problem(404, "not-found");
-    // M4 (第1報, 2026-11-24): :id も読み取りの窓の内側 (search/list/history と共有)。
-    const token = await tokenWithRole(request, "read");
-    if (!token) return unauthorizedRes();
-    const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
-    if (!readRate.allowed) return problem(429, "rate-limit", "read rate limit exceeded");
-    const [row] = await db.select().from(memories)
-      .where(eq(memories.id, pid)).limit(1);
-    if (!row) return problem(404, "not-found");
-    return jsonResponse(memView(row));
-  })),
+// --- 訂正（§3.2: snapshotを残す） ---
+app.patch("/memory/:id", requireWrite, async (c) => {
+  // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
+  if (!isUuid(c.req.param("id"))) return problem(c, 404, "not-found");
+  const token = c.get("token");
+  const parsed = parseBody(CorrectMemory)(await c.req.json().catch(() => null));
+  if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
+  const crules = correctRuleIssues(parsed.data);
+  if (crules.length > 0) return problem(c, 400, "validation", crules);
+  try {
+    const row = await correctMemory(c.req.param("id"), parsed.data, "token:" + token.name);
+    return c.json(memView(row));
+  } catch (e) {
+    return conflictOrError(c, e);
+  }
+});
 
-  // --- 履歴 (#1, M05): append-only の行を新しいイベント順 (DESC) で読む ---
-  // 注: create は仮想イベント 1 (M02採番設計) なので、変化を受けていない
-  // 新規記憶の履歴は 0 行から始まる。snapshot は「そのイベントの直前の姿」。
-  HttpRouter.route("GET", "/memory/:id/history", h(async (request, params) => {
-    const pid = params["id"] ?? "";
-    // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
-    if (!isUuid(pid)) return problem(404, "not-found");
-    const token = await tokenWithRole(request, "read");
-    if (!token) return unauthorizedRes();
-    const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
-    if (!readRate.allowed) return problem(429, "rate-limit", "read rate limit exceeded");
-    const parsed = parseBody(HistoryQuery)({
-      limit: Number(queryOf(request, "limit") ?? 50),
-      offset: Number(queryOf(request, "offset") ?? 0),
-    });
-    if (!parsed.success) return problem(400, "validation", parsed.error.issues);
-    const id = pid;
-    const [row] = await db.select().from(memories).where(eq(memories.id, id)).limit(1);
-    if (!row) return problem(404, "not-found");
-    const revs = await db.select().from(memoryRevisions)
-      .where(eq(memoryRevisions.memoryId, id))
-      .orderBy(desc(memoryRevisions.revision))
-      .limit(parsed.data.limit).offset(parsed.data.offset);
-    const [counted] = await db.select({ n: sql<number>`count(*)::int` })
-      .from(memoryRevisions).where(eq(memoryRevisions.memoryId, id));
-    reflog("history", token.name, row.scopeType, row.scopeId, null, revs.length);
-    return jsonResponse({
-      id: row.id,
-      title: row.title,
-      status: row.status,
-      revision: row.revision,
-      total: Number(counted.n),
-      limit: parsed.data.limit,
-      offset: parsed.data.offset,
-      revisions: revs.map((r) => {
-        // snapshot から埋め込み (1536次元) だけは応答に乗せない
-        const snap = { ...(r.snapshot as Record<string, unknown>) };
-        delete snap.embedding;
-        return {
-          revision: r.revision,
-          event: r.event,
-          changed_by: r.changedBy,
-          changed_at: r.changedAt.toISOString(),
-          note: r.note,
-          snapshot: snap,
-        };
-      }),
-    });
-  })),
+// --- 削除: admin=人間のみ（§5.1 権限3分離） ---
+app.delete("/memory/:id", requireAdmin, async (c) => {
+  // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
+  if (!isUuid(c.req.param("id"))) return problem(c, 404, "not-found");
+  const token = c.get("token");
+  try {
+    await deleteMemory(c.req.param("id"), "token:" + token.name);
+    return c.body(null, 204);
+  } catch (e) {
+    return conflictOrError(c, e);
+  }
+});
 
-  // --- 訂正（§3.2: snapshotを残す） ---
-  HttpRouter.route("PATCH", "/memory/:id", h(async (request, params) => {
-    const pid = params["id"] ?? "";
-    // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
-    if (!isUuid(pid)) return problem(404, "not-found");
-    const token = await tokenWithRole(request, "write");
-    if (!token) return unauthorizedRes();
-    const parsed = parseBody(CorrectMemory)(await jsonBodyOr(request, null));
-    if (!parsed.success) return problem(400, "validation", parsed.error.issues);
-    const crules = correctRuleIssues(parsed.data);
-    if (crules.length > 0) return problem(400, "validation", crules);
-    try {
-      const row = await correctMemory(pid, parsed.data, "token:" + token.name);
-      return jsonResponse(memView(row));
-    } catch (e) {
-      return conflictOrError(e);
-    }
-  })),
-
-  // --- 削除: admin=人間のみ（§5.1 権限3分離） ---
-  HttpRouter.route("DELETE", "/memory/:id", h(async (request, params) => {
-    const pid = params["id"] ?? "";
-    // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
-    if (!isUuid(pid)) return problem(404, "not-found");
-    const token = await tokenWithRole(request, "admin");
-    if (!token) return unauthorizedRes();
-    try {
-      await deleteMemory(pid, "token:" + token.name);
-      return noContent();
-    } catch (e) {
-      return conflictOrError(e);
-    }
-  })),
-
-  // --- 復活 (#2, M05): admin=人間が誤操作を巻き戻す ---
-  HttpRouter.route("POST", "/memory/:id/restore", h(async (request, params) => {
-    const pid = params["id"] ?? "";
-    // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
-    if (!isUuid(pid)) return problem(404, "not-found");
-    const token = await tokenWithRole(request, "admin");
-    if (!token) return unauthorizedRes();
-    const parsed = parseBody(RestoreInput)(await jsonBodyOr(request, {}));
-    if (!parsed.success) return problem(400, "validation", parsed.error.issues);
-    try {
-      const row = await restoreMemory(pid, parsed.data.note ?? null, "token:" + token.name);
-      return jsonResponse(memView(row));
-    } catch (e) {
-      return conflictOrError(e);
-    }
-  })),
-];
+// --- 復活 (#2, M05): admin=人間が誤操作を巻き戻す ---
+app.post("/memory/:id/restore", requireAdmin, async (c) => {
+  // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
+  if (!isUuid(c.req.param("id"))) return problem(c, 404, "not-found");
+  const token = c.get("token");
+  const parsed = parseBody(RestoreInput)(await c.req.json().catch(() => ({})));
+  if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
+  try {
+    const row = await restoreMemory(c.req.param("id"), parsed.data.note ?? null, "token:" + token.name);
+    return c.json(memView(row));
+  } catch (e) {
+    return conflictOrError(c, e);
+  }
+});
 
 // --- cron（Vercel は GET で叩く; Authorization: Bearer CRON_SECRET） ---
-// M07d: middleware だった cronGuard は boolean の検査関数にした。
-const cronOk = (request: HttpServerRequest.HttpServerRequest): boolean => {
+const cronGuard = createMiddleware<Env>(async (c, next) => {
   const secret = process.env.CRON_SECRET;
-  return Boolean(secret) && headerOf(request, "authorization") === "Bearer " + secret;
-};
-
-const cronTtlSweep = h(async (request) => {
-  if (!cronOk(request)) return unauthorizedRes();
-  return jsonResponse({ expired: await ttlSweep() });
+  if (!secret || c.req.header("authorization") !== "Bearer " + secret) {
+    return c.json({ title: "unauthorized" }, 401);
+  }
+  await next();
 });
-
-const cronAuditExport = h(async (request) => {
-  if (!cronOk(request)) return unauthorizedRes();
-  return jsonResponse({ exported: await auditExport() });
-});
+app.get("/cron/ttl-sweep", cronGuard, async (c) => c.json({ expired: await ttlSweep() }));
+app.post("/cron/ttl-sweep", cronGuard, async (c) => c.json({ expired: await ttlSweep() }));
+app.get("/cron/audit-export", cronGuard, async (c) => c.json({ exported: await auditExport() }));
+app.post("/cron/audit-export", cronGuard, async (c) => c.json({ exported: await auditExport() }));
 
 // --- 書き口: GitHub issue → 記憶（同期bot, §4） ---
-const hooksGithub = h(async (request) => {
-  // 署名検証は body の原型 (raw) に対して行う (ADR-0005 と同じ理由。
-  // JSON 往復だと鍵付きの正規化で署名が外れる)。
-  const raw = await Effect.runPromise(request.text).catch(() => "");
-  if (!verifyGithubSignature(raw, headerOf(request, "x-hub-signature-256") ?? undefined)) {
-    return unauthorizedRes();
+app.post("/hooks/github", async (c) => {
+  const raw = await c.req.raw.clone().text();
+  if (!verifyGithubSignature(raw, c.req.header("x-hub-signature-256"))) {
+    return c.json({ title: "unauthorized" }, 401);
   }
   // N-2, 2026-11-23: 署名が正しくても流し込まれる窓を作る。
   const ghRate = await checkAndIncr("hook:github", Number(process.env.HOOK_RATE_LIMIT_PER_HOUR ?? "60"));
-  if (!ghRate.allowed) return jsonResponse({ title: "rate-limit" }, 429);
+  if (!ghRate.allowed) return c.json({ title: "rate-limit" }, 429);
   let payload: unknown;
-  try { payload = JSON.parse(raw); } catch { return jsonResponse({ title: "bad payload" }, 400); }
+  try { payload = JSON.parse(raw); } catch { return c.json({ title: "bad payload" }, 400); }
   // N-4: 例外の中身は応答に乗せずログに置く。
   const out = await handleGithubIssue(payload).catch((e) => {
     console.error("hooks/github unhandled:", e);
     return { ok: false, error: "internal error" };
   });
-  return jsonResponse(out);
+  return c.json(out);
 });
 
 // --- 人間の読み口: Slack /why（§4） ---
-const hooksSlack = h(async (request) => {
-  const raw = await Effect.runPromise(request.text).catch(() => "");
-  if (!verifySlackSignature(raw, headerOf(request, "x-slack-signature") ?? undefined, headerOf(request, "x-slack-request-timestamp") ?? undefined)) {
-    return unauthorizedRes();
+app.post("/hooks/slack", async (c) => {
+  const raw = await c.req.raw.clone().text();
+  if (!verifySlackSignature(raw, c.req.header("x-slack-signature"), c.req.header("x-slack-request-timestamp"))) {
+    return c.json({ title: "unauthorized" }, 401);
   }
   // N-2, 2026-11-23: フック共通の窓。
   const slackRate = await checkAndIncr("hook:slack", Number(process.env.HOOK_RATE_LIMIT_PER_HOUR ?? "60"));
-  if (!slackRate.allowed) return jsonResponse({ title: "rate-limit" }, 429);
-  return jsonResponse(await handleSlack(raw));
+  if (!slackRate.allowed) return c.json({ title: "rate-limit" }, 429);
+  return c.json(await handleSlack(raw));
 });
-
-const allRoutes = [
-  ...routes,
-  HttpRouter.route("GET", "/cron/ttl-sweep", cronTtlSweep),
-  HttpRouter.route("POST", "/cron/ttl-sweep", cronTtlSweep),
-  HttpRouter.route("GET", "/cron/audit-export", cronAuditExport),
-  HttpRouter.route("POST", "/cron/audit-export", cronAuditExport),
-  HttpRouter.route("POST", "/hooks/github", hooksGithub),
-  HttpRouter.route("POST", "/hooks/slack", hooksSlack),
-];
-
-// M07d: 旧 app (Hono) の契約互換 shim。test は app.request(path, init) を
-// 使うので、webHandler に Request を作って渡すだけの薄い橋を残した。
-// module scope の副作用はゼロのまま (lazy proxy の家規維持)。
-let webMemo: ((request: Request) => Promise<Response>) | null = null;
-const webHandler = (): ((request: Request) => Promise<Response>) => {
-  if (webMemo === null) {
-    const web = HttpRouter.toWebHandler(
-      Layer.provideMerge(HttpRouter.addAll(allRoutes), HttpRouter.layer),
-      { disableLogger: true },
-    );
-    webMemo = (request: Request): Promise<Response> => web.handler(request);
-  }
-  return webMemo;
-};
-
-export const app = {
-  request: (path: string | URL, init?: RequestInit): Promise<Response> =>
-    webHandler()(new Request(new URL(String(path), "http://localhost"), init)),
-  fetch: (request: Request): Promise<Response> => webHandler()(request),
-};
 
 // ===== dual-contract handler (src/entry.ts + 正規化) =====
 //
