@@ -459,18 +459,19 @@ export const requireAdmin = requireRole("admin");
 // ===== ratelimit (src/lib/ratelimit.ts) =====
 
 // 固定1時間窓。serverless なので回数はDBに置く（§12.5）
+// H2 (問題報告書第1報, 2026-11-24): 読み→書きの2段階を1文のアップサートに集約。
+// 2段階だと並走が同じ count を読んで両方 +1 を書き、制限をすり抜ける。
+// RETURNING で挙上後の実値を受け取り、その実値で判定する。
 export const checkAndIncr = async (subject: string, limitPerHour: number) => {
   const windowStart = new Date(Math.floor(Date.now() / 3600000) * 3600000);
-  const [row] = await db.select().from(ratelimits)
-    .where(and(eq(ratelimits.subject, subject), eq(ratelimits.windowStart, windowStart)))
-    .limit(1);
-  const count = (row?.count ?? 0) + 1;
-  await db.insert(ratelimits)
-    .values({ subject, windowStart, count })
+  const [row] = await db.insert(ratelimits)
+    .values({ subject, windowStart, count: 1 })
     .onConflictDoUpdate({
       target: [ratelimits.subject, ratelimits.windowStart],
-      set: { count },
-    });
+      set: { count: sql`${ratelimits.count} + 1` },
+    })
+    .returning({ count: ratelimits.count });
+  const count = row?.count ?? 1;
   return { allowed: count <= limitPerHour, count };
 }
 
@@ -702,12 +703,20 @@ export const memView = (row: MemoryRow) => {
   };
 }
 
+// H3 (第1報, 2026-11-24): 冪等キーが既に使われていた時の「再応答」例外。
+// createMemoryFx の tx 内で throw されるので記憶の作成は巻き戻り、
+// route が保存済みの応答で 201 を返す (ServiceDefect を経由して届く)。
+export class IdemReplay {
+  constructor(public response: unknown) {}
+}
+
 // --- 書込: 埋め込み → 近傍検査 → tx で supersede+insert（§5.1/§12.4） ---
 // M07c: Effect プログラムが本体。旧名の createMemory は互換ラッパ。
 export const createMemoryFx = (
   input: WriteMemoryInput,
   createdBy: string,
   trust: "verified" | "provisional" | "external" = "provisional",
+  idempotencyKey?: string,
 ): Effect.Effect<MemoryRow, ServiceFail, never> =>
   Effect.gen(function* () {
     // N-5, 2026-11-23: 明示id指定の重複は類似ガードより先に返す。
@@ -790,6 +799,22 @@ export const createMemoryFx = (
         expiresAt,
         createdBy,
       }).returning();
+      // H3 (第1報, 2026-11-24): 冪等キーの保存を記憶作成と同じ tx に置く。
+      // 旧実装は create の外で insert していたので、作成は失敗したのに
+      // キーだけ残った (同じキーが二度と使えない事故) り、並走が同キーで
+      // 二重作成できた。ON CONFLICT DO NOTHING で先着を掴めなければ
+      // tx を巻き戻し、保存済み応答で 201 を返す (dry_run はキー不消費)。
+      if (idempotencyKey) {
+        const [claimed] = await tx.insert(idempotencyKeys)
+          .values({ key: idempotencyKey, response: memView(row) })
+          .onConflictDoNothing()
+          .returning({ key: idempotencyKeys.key });
+        if (!claimed) {
+          const [prev] = await tx.select().from(idempotencyKeys)
+            .where(eq(idempotencyKeys.key, idempotencyKey)).limit(1);
+          throw new IdemReplay(prev?.response ?? null);
+        }
+      }
       return row;
     }));
   });
@@ -799,7 +824,8 @@ export const createMemory = async (
   input: WriteMemoryInput,
   createdBy: string,
   trust: "verified" | "provisional" | "external" = "provisional",
-): Promise<MemoryRow> => runService(createMemoryFx(input, createdBy, trust));
+  idempotencyKey?: string,
+): Promise<MemoryRow> => runService(createMemoryFx(input, createdBy, trust, idempotencyKey));
 
 // --- 訂正: snapshot を残して revision+1（§3.2/§5.1） ---
 // M03 (2026-11-23): 訂正後の本体の姿に書込ルールを再適用する。
@@ -864,6 +890,12 @@ export const correctMemoryFx = (
         .for("update");
       if (!locked) throw new ConflictError("target-not-active", [], "対象が active でない");
       assertEvent(locked.status, "correct");
+      // H1 (第1報, 2026-11-24): tx の外で読んだ old と版が同じ時だけ書く
+      // (楽観ロック)。読みとロックの間に別の訂正・削除が通っていたら 409 で
+      // 差し戻す (マージをやり直させる)。
+      if (locked.revision !== old.revision) {
+        throw new ConflictError("stale-write", [], "変更の途中で対象が更新された");
+      }
       const rev = await nextRevision(tx, locked.id, locked.revision);
 
       await tx.insert(memoryRevisions).values({
@@ -1185,12 +1217,26 @@ export const handleGithubIssue = async (payload: unknown): Promise<{ ok: boolean
   if (!type) return { ok: false, skipped: "no type:* label" };
 
   const body = String(issue.body ?? "");
-  const content = section(body, "内容") || body;
-  const reason = section(body, "理由") || undefined;
-  const evidenceUrl = (body.match(/https?:\/\/\S+/) ?? [])[0];
+  // H4 (第1報, 2026-11-24): フォーム欄が空だと GitHub は _No response_ を
+  // 埋める。欄の実体は「空」なのでその値は空として扱う (decision の理由
+  // 必須が欄送りで素通りする事故を消す)。あわせて「根拠permalink」と
+  // ttl_days の2欄を欄として読む。
+  const rawSection = (heading: string): string => {
+    const v = section(body, heading);
+    return v === "" || v === "_No response_" ? "" : v;
+  };
+  const content = rawSection("内容") || body;
+  const reason = rawSection("理由") || undefined;
+  const evidenceField = rawSection("根拠permalink");
+  const ttlField = rawSection("ttl_days");
+  const evidenceUrl = evidenceField !== "" ? evidenceField : (body.match(/https?:\/\/\S+/) ?? [])[0];
 
   const ttlLabel = labels.find((n) => n.startsWith("ttl:"));
-  const ttlDays = ttlLabel ? Number(ttlLabel.split(":")[1]) : (type === "todo" ? 14 : null);
+  const labelTtl = ttlLabel ? Number(ttlLabel.split(":")[1]) : null;
+  // 優先順位: フォーム欄 > ttl:N ラベル (旧形式) > todo の既定14日。それ以外は永続。
+  const ttlDays: number | null = ttlField !== ""
+    ? Number(ttlField)
+    : (labelTtl != null && Number.isFinite(labelTtl) ? labelTtl : (type === "todo" ? 14 : null));
 
   const scope = {
     type: process.env.DEFAULT_SCOPE_TYPE ?? "project",
@@ -1212,13 +1258,54 @@ export const handleGithubIssue = async (payload: unknown): Promise<{ ok: boolean
     ttl_days: ttlDays as number | null,
     tags: labels.filter((n) => n !== "memory" && !n.startsWith("type:")),
   };
+  const actor = "github:" + (issue.user?.login ?? "unknown");
+
+  // H4 (第1報, 2026-11-24): issue と記憶を 1:1 で結ぶ。目印は evidence の
+  // kind=issue ref=issue URL (jsonb containment で引く)。「edited」は対応する
+  // active 記憶を PATCH に載せ替え、開き直りの新規作成 (409 と
+  // memory:conflict ラベルの連発) を止める。対象が無い/activeでない時は
+  // 従来どおり新規作成へ回す。
+  if (p.action === "edited") {
+    const issueUrl = issue.html_url ?? "about:blank";
+    const rows = await db.execute(sql`
+      SELECT id, status FROM memories
+      WHERE evidence @> ${JSON.stringify([{ kind: "issue", ref: issueUrl }])}::jsonb
+      ORDER BY (status = 'active') DESC, created_at ASC
+      LIMIT 1`);
+    const [existing] = rows as unknown as Array<{ id: string; status: string }>;
+    if (existing && existing.status === "active") {
+      const patch = {
+        title: issue.title ?? "(untitled)",
+        content,
+        ...(reason ? { reason } : {}),
+        evidence,
+        ...(ttlDays !== null && Number.isFinite(ttlDays) ? { ttl_days: ttlDays } : {}),
+        note: "issue編集 (edited) を反映",
+      };
+      const pp = parseBody(CorrectMemory)(patch);
+      if (!pp.success) return { ok: false, skipped: "invalid patch: " + String(pp.error.issues[0]?.message) };
+      const crules = correctRuleIssues(pp.data);
+      if (crules.length > 0) return { ok: false, skipped: "invalid patch: " + crules[0].message };
+      try {
+        const row = await correctMemory(existing.id, pp.data, actor);
+        return { ok: true, memory: { id: row.id, title: row.title, updated: true } };
+      } catch (e) {
+        if (e instanceof ConflictError) {
+          await addLabel(issue, "memory:conflict");
+          return { ok: true, conflict: e.candidates };
+        }
+        throw e;
+      }
+    }
+  }
+
   const parsed = parseBody(WriteMemory)(input);
   if (!parsed.success) return { ok: false, skipped: "invalid input: " + String(parsed.error.issues[0]?.message) };
   const rules = writeRuleIssues(parsed.data);
   if (rules.length > 0) return { ok: false, skipped: "invalid input: " + rules[0].message };
 
   try {
-    const row = await createMemory(parsed.data, "github:" + (issue.user?.login ?? "unknown"));
+    const row = await createMemory(parsed.data, actor);
     return { ok: true, memory: { id: row.id, title: row.title } };
   } catch (e) {
     if (e instanceof ConflictError) {
@@ -1376,6 +1463,12 @@ const problem = (c: any, status: number, type: string, detail?: unknown) => {
   }, status);
 }
 
+// H5 (第1報, 2026-11-24): :id 系の全経路で UUID 形式を先に検査する。
+// 素通りさせると Postgres の型エラー (22P02) が 500 で吹き出す。
+// 形式が違う id も「実在しない id」と同じ扱いの 404 にする。
+const isUuid = (s: string): boolean =>
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
+
 // 409 の導線 (#4, M05): AI が次の一手に迷わないよう具体的な行動例を添える。
 // 409 は差し戻して終わりではなく、再提出の道を示すための応答にする。
 const nextActionsFor = (subtype: string, candidates: unknown[]): Array<Record<string, unknown>> => {
@@ -1416,6 +1509,10 @@ const nextActionsFor = (subtype: string, candidates: unknown[]): Array<Record<st
       return [
         { action: "inspect", description: "置換対象を確認する", request: { method: "GET", path: "/memory/<id>/history" } },
         { action: "reword", description: "supersedes を外して新規として出す", request: { method: "POST", path: "/memory" } },
+      ];
+    case "stale-write":
+      return [
+        { action: "inspect", description: "他の変更が先に通った。最新の姿を確認して作り直す", request: { method: "GET", path: "/memory/<id>" } },
       ];
     default:
       return [];
@@ -1550,7 +1647,11 @@ app.post("/memory", requireWrite, async (c) => {
     }
   }
 
-  const idem = c.req.header("idempotency-key");
+  // H3 (第1報, 2026-11-24): キーは「token名#受領値」に scoped する
+  // (旧実装は生値だったので、他人の token で Read するだけで他人の書込
+  // 応答が覗けた)。再送の fast-path は従来どおり照会で返す。
+  const idemRaw = c.req.header("idempotency-key");
+  const idem = idemRaw ? token.name + "#" + idemRaw : null;
   if (idem) {
     const [cached] = await db.select().from(idempotencyKeys)
       .where(eq(idempotencyKeys.key, idem)).limit(1);
@@ -1558,11 +1659,15 @@ app.post("/memory", requireWrite, async (c) => {
   }
 
   try {
-    const row = await createMemory(parsed.data, "token:" + token.name);
-    if (idem) await db.insert(idempotencyKeys).values({ key: idem, response: memView(row) });
+    const row = await createMemory(parsed.data, "token:" + token.name, "provisional", idem ?? undefined);
     reflog(c, "write", token.name, row.scopeType, row.scopeId, parsed.data.title, 1);
     return c.json(memView(row), 201);
   } catch (e) {
+    if (e instanceof IdemReplay) {
+      // 同 tx 内の先着 (並走) : 記憶の作成は巻き戻っている。保存済み応答で応える。
+      if (e.response == null) return problem(c, 500, "internal");
+      return c.json(e.response, 201);
+    }
     return conflictOrError(c, e);
   }
 });
@@ -1630,6 +1735,8 @@ app.get("/memory/context", requireRead, async (c) => {
 });
 
 app.get("/memory/:id", requireRead, async (c) => {
+  // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
+  if (!isUuid(c.req.param("id"))) return problem(c, 404, "not-found");
   const [row] = await db.select().from(memories)
     .where(eq(memories.id, c.req.param("id"))).limit(1);
   if (!row) return problem(c, 404, "not-found");
@@ -1640,6 +1747,8 @@ app.get("/memory/:id", requireRead, async (c) => {
 // 注: create は仮想イベント 1 (M02採番設計) なので、変化を受けていない
 // 新規記憶の履歴は 0 行から始まる。snapshot は「そのイベントの直前の姿」。
 app.get("/memory/:id/history", requireRead, async (c) => {
+  // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
+  if (!isUuid(c.req.param("id"))) return problem(c, 404, "not-found");
   const token = c.get("token");
   const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
   if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
@@ -1684,6 +1793,8 @@ app.get("/memory/:id/history", requireRead, async (c) => {
 
 // --- 訂正（§3.2: snapshotを残す） ---
 app.patch("/memory/:id", requireWrite, async (c) => {
+  // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
+  if (!isUuid(c.req.param("id"))) return problem(c, 404, "not-found");
   const token = c.get("token");
   const parsed = parseBody(CorrectMemory)(await c.req.json().catch(() => null));
   if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
@@ -1699,6 +1810,8 @@ app.patch("/memory/:id", requireWrite, async (c) => {
 
 // --- 削除: admin=人間のみ（§5.1 権限3分離） ---
 app.delete("/memory/:id", requireAdmin, async (c) => {
+  // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
+  if (!isUuid(c.req.param("id"))) return problem(c, 404, "not-found");
   const token = c.get("token");
   try {
     await deleteMemory(c.req.param("id"), "token:" + token.name);
@@ -1710,6 +1823,8 @@ app.delete("/memory/:id", requireAdmin, async (c) => {
 
 // --- 復活 (#2, M05): admin=人間が誤操作を巻き戻す ---
 app.post("/memory/:id/restore", requireAdmin, async (c) => {
+  // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
+  if (!isUuid(c.req.param("id"))) return problem(c, 404, "not-found");
   const token = c.get("token");
   const parsed = parseBody(RestoreInput)(await c.req.json().catch(() => ({})));
   if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
