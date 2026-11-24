@@ -111,8 +111,8 @@ describe("M2: restore は置換連鎖・近傍・埋め込みモデルを見る"
       type: "fact", scope: scope("m2embed"), title, content,
     } });
     expect(f.status).toBe(201);
-    // 移行前の状態を捏造: モデル名を旧運用に偽る
-    await db.update(memories).set({ embeddingModel: "legacy-0.x" })
+    // 移行前の状態を捏造: モデル名を旧運用に偽り、ベクトルも抜く
+    await db.update(memories).set({ embeddingModel: "legacy-0.x", embedding: null })
       .where(eq(memories.id, f.json?.id));
     const del = await req("DELETE", "/memory/" + f.json?.id, { token: t.admin });
     expect(del.status).toBe(204);
@@ -124,7 +124,14 @@ describe("M2: restore は置換連鎖・近傍・埋め込みモデルを見る"
     const [row] = await db.select().from(memories)
       .where(eq(memories.id, f.json?.id)).limit(1);
     expect(row?.embeddingModel).toBe("mock-embedding");
-    expect(JSON.stringify(row?.embedding)).toBe(JSON.stringify(mockEmbedding(title + "\n" + content)));
+    // pgvector は単精度 (float4) で成分を丸めるので、完全一致ではなく
+    // 許容差で現行モックの埋め込みと一致を確認する。
+    const expectVec = mockEmbedding(title + "\n" + content);
+    const actual = row?.embedding ?? [];
+    expect(actual.length).toBe(expectVec.length);
+    for (let i = 0; i < expectVec.length; i++) {
+      expect(Math.abs(actual[i] - expectVec[i])).toBeLessThan(1e-5);
+    }
   });
 });
 
