@@ -25,6 +25,7 @@
     "test:db": "node scripts/prepare-db.mjs && drizzle-kit push && node scripts/apply-indexes.mjs"
   },
   "dependencies": {
+    "@vercel/functions": "^3.11.3",
     "drizzle-orm": "^0.38.3",
     "effect": "4.0.0",
     "hono": "^4.6.14",

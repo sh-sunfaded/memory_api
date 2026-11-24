@@ -3,6 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 // H6 (2026-11-24 報告書): MCP inputSchema の null広告が実行時の受理と
 // 一致することを往復で固定する (export.ts の広告正直化の回帰検査)。
+// H7 (改訂4, 2026-11-24): あわせて全 anyOf が配列形であることを固定する
+// (旧実装は1枝に畳んだ anyOf をオブジェクト形で残した)。
 import { describe, expect, it } from "vitest";
 import { buildTools } from "../mcp/export";
 import { ContextQuery, CorrectMemory, SearchMemory, WriteMemory, parseBody } from "../../api/[...path]";
@@ -88,5 +90,31 @@ describe("H6: MCP 広告と実行時の null 整合", () => {
       evidence: [{ kind: "url", ref: "https://e.example/1", quote: null }],
     });
     expect(r.success).toBe(false);
+  });
+});
+
+describe("H7: anyOf は必ず配列形 (1枝は親へ展開済み)", () => {
+  // 深さ無制限の全域走査: definitions 含め、どこに潜んでいても検査する
+  const unionKeys = ["anyOf", "oneOf", "allOf"];
+  const assertUnionsAreArrays = (node: unknown, path: string): void => {
+    if (Array.isArray(node)) {
+      node.forEach((m, i) => assertUnionsAreArrays(m, path + "[" + i + "]"));
+      return;
+    }
+    if (typeof node !== "object" || node === null) return;
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      if (unionKeys.includes(k)) {
+        expect({ path: path + "." + k, isArray: Array.isArray(v) }).toEqual({ path: path + "." + k, isArray: true });
+      }
+      assertUnionsAreArrays(v, path + "." + k);
+    }
+  };
+
+  it("全ツールの inputSchema 全域で anyOf/oneOf/allOf は全て配列", async () => {
+    const tools = await buildTools();
+    expect(tools.length).toBe(4);
+    for (const tool of tools) {
+      assertUnionsAreArrays(tool.inputSchema, tool.name);
+    }
   });
 });

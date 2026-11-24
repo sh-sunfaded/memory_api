@@ -1,0 +1,7 @@
+/*
+# 許可リスト形式 (ADR-0012, 問題報告書改訂4 M16): 最初の行 /* で全部を ignore し、
+# ! で始まる行だけを deploy に含める。deploy に必要な物: api/ と vercel.json と package.json。
+# 仕様: https://vercel.com/docs/deployments/vercel-ignore
+!/api
+!/vercel.json
+!/package.json

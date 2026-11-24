@@ -19,6 +19,10 @@ import { CorrectMemory, ContextQuery, SearchMemory, WriteMemory, parseBody } fro
 // よって広告は JSON 形状の推測に頼らず、その場で null を decode してみた
 // 実測から引く: 実行時に拒否する項目は null枝を落とし、実行時に受理する
 // 項目 (NullOr) は null枝を1本だけ残す。schema-ads.test.ts が往復を固定する。
+//
+// H7 (改訂4, 2026-11-24): 枝が1本に畳まれた anyOf は「anyOf: { 枝 }」の
+// オブジェクト形として残さず、キーごと消して親へ展開する (JSON Schema の
+// anyOf は配列でなければならない)。schema-ads.test.ts が全 anyOf の配列性を検査する。
 
 const probeBase: Record<string, Record<string, unknown>> = {
   memory_search: { q: "x", scope: { type: "project", id: "x" } },
@@ -31,7 +35,19 @@ const isNullBranch = (node: unknown): boolean =>
   typeof node === "object" && node !== null &&
   (node as Record<string, unknown>).type === "null";
 
-// 実行時に null を拒否する項目: null枝を全部落とす (anyOf が1枝なら本体に戻す)
+// H7 (改訂4, 2026-11-24): JSON Schema の anyOf は配列でなければならない。
+// 旧実装は枝が1本に畳まれたとき「anyOf: { 枝 }」(オブジェクト形) を残し、
+// 出力.tools.json に不正な箇所を10か所作った (報告書 H7)。1本に畳まれた
+// anyOf はキーごと消して枝の内容を親へ展開する。anyOf は AND 意味論なので、
+// 枝と親で衝突しないキー同士の併合が等価になる (衝突したら親を守る)。
+const mergeIntoParent = (out: Record<string, unknown>, branch: unknown): void => {
+  if (typeof branch !== "object" || branch === null || Array.isArray(branch)) return;
+  for (const [bk, bv] of Object.entries(branch as Record<string, unknown>)) {
+    if (!(bk in out)) out[bk] = bv;
+  }
+};
+
+// 実行時に null を拒否する項目: null枝を全部落とす
 const dropNullBranches = (node: unknown): unknown => {
   if (Array.isArray(node)) return node.map(dropNullBranches);
   if (typeof node !== "object" || node === null) return node;
@@ -43,7 +59,8 @@ const dropNullBranches = (node: unknown): unknown => {
     }
     const kept = (v as unknown[]).filter((m) => !isNullBranch(m)).map(dropNullBranches);
     if (kept.length === 0) continue;
-    out[k] = kept.length === 1 ? kept[0] : kept;
+    if (kept.length === 1) { mergeIntoParent(out, kept[0]); continue; }
+    out[k] = kept;
   }
   return out;
 };
@@ -75,7 +92,9 @@ const keepSingleNull = (node: unknown): unknown => {
       flat.push(keepSingleNull(m));
     };
     (v as unknown[]).forEach(walk);
-    out[k] = flat.length === 1 ? flat[0] : flat;
+    // H7 (改訂4, 2026-11-24): 1本に畳まれた anyOf はオブジェクト形に残さず親へ展開
+    if (flat.length === 1) { mergeIntoParent(out, flat[0]); continue; }
+    out[k] = flat;
   }
   return out;
 };
@@ -140,3 +159,4 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.a
   writeFileSync("mcp/tools.json", JSON.stringify({ tools }, null, 2));
   console.log("mcp/tools.json written (" + tools.length + " tools)");
 }
+

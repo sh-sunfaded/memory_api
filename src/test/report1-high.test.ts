@@ -5,6 +5,7 @@
 // H1: PATCH 楽観ロック / H2: レート制限の1文アップサート /
 // H3: 冪等キーの token scoping と tx 内保存 / H4: GitHub bot の欄読みと
 // edited の PATCH 載せ替え / H5: :id 系の UUID 前置検査。
+// M11 (改訂4, 2026-11-24): edited の載せ替えは github: 由来の記憶に限る回帰を追加。
 import { afterAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { Effect } from "effect";
@@ -144,7 +145,7 @@ describe("H3: 冪等キーは token に scoped され作成と同じ tx で保�
     expect(r1.status).toBe(201);
     expect(r2.status).toBe(201);
     expect(r2.json?.id).not.toBe(r1.json?.id);
-    // 保存されたキーは token名#生キー の2行 (分離の実証)
+    // 保存されたキーは token id#生キー の2行 (分離の実証, L13 改訂4: id で scoped)
     const keys = await db.select({ key: idempotencyKeys.key }).from(idempotencyKeys);
     const scoped = keys.map((k) => k.key).filter((k) => k.endsWith("#k-h3b"));
     expect(scoped.length).toBe(2);
@@ -243,5 +244,33 @@ describe("H4: GitHub bot はフォーム欄を読み、edited は同一記憶を
     const m = out.memory as { id: string; updated?: boolean };
     expect(m.id).toBeTruthy();
     expect(m.updated).toBeUndefined();
+  });
+
+  it("M11: github: 以外が作った同じ根拠の記憶は edited の載せ替え対象にしない", async () => {
+    const n = "h4e";
+    const t = await tokens();
+    // API 書込 (created_by = "token:...") で同じ issue を根拠に持つ記憶を作る
+    const w = await req("POST", "/memory", { token: t.writer, body: {
+      type: "fact",
+      scope: scope("m11"),
+      title: "API経由の同じ根拠の記憶",
+      content: "edited で載せ替えられない本文 " + RUN,
+      evidence: [{ kind: "issue", ref: "https://github.com/sh-sunfaded/memory_api/issues/" + RUN + "-" + n }],
+    }});
+    expect(w.status).toBe(201);
+
+    const edited = await handleGithubIssue(ghPayload("edited", {
+      n, type: "fact", content: "編集後の本文 " + n, reason: "紛れ込みの検査",
+    }));
+    expect(edited.ok).toBe(true);
+    const em = edited.memory as { id: string; updated?: boolean };
+    // github: 由来の対応物が無いので新規作成へフォールバック (既存には触れない)
+    expect(em.updated).toBeUndefined();
+    expect(em.id).not.toBe(w.json?.id);
+
+    // API 経由で作った側は無傷のまま
+    const [row] = await db.select().from(memories).where(eq(memories.id, w.json?.id)).limit(1);
+    expect(row?.content).toBe("edited で載せ替えられない本文 " + RUN);
+    expect(row?.revision).toBe(1);
   });
 });
