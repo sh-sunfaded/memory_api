@@ -17,6 +17,7 @@ AIのための記憶API。決定・事実・制約・好み・TODOを、根拠�
 - **書き口**: GitHub issueフォーム（`.github/ISSUE_TEMPLATE/memory.yml`）→ 同期bot（webhook, 片方向 GitHub→API）
 - **読み口**: MCP/Function Calling（`npm run mcp` で inputSchema 生成）と Slack /why
 - **埋め込み**: Gemini `gemini-embedding-001` → `api/embeddings.ts` adapterが1536次元に縮小してOpenAI型で供給（ADR-0007）
+- **test**: vitest 5 + @effect/vitest 4（M07e・ADR-0010。時刻依存の検査は `it.effect` + TestClock で決定的に）
 
 ## セットアップ
 

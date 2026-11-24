@@ -12,6 +12,9 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # M07e: job 規定の 360 分をハングが食い潰すのを止める。report step は
+    # timeout 後も always() で走り、ci-reports への報告を保証する。
+    timeout-minutes: 45
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -61,6 +64,8 @@ jobs:
 
       - id: tests
         continue-on-error: true
+        # M07e: 通常は数分。10 分超は異常なので打ち切り、tail で停止位置を見る。
+        timeout-minutes: 10
         run: |
           npx vitest run 2>&1 | tee vitest-output.txt
           code=${PIPESTATUS[0]}
