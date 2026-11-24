@@ -7,7 +7,7 @@ q,scope,expected_id
 "埋め込みモデルはどう管理するか",project:memory_api,7a4f0000-1111-4a2b-9c3d-000000000007
 "PATCH /memory/:id のリクエスト形はどうなっているか",project:memory-api,4a200000-2026-4a2b-9c3d-000000000954
 "decisionタイプの記憶には何が必須か",project:memory-api,4a200000-2026-4a2b-9c3d-000000000955
-"goldenクエリは何問に育てる予定か",project:memory_api,c0de0000-1111-4a2b-9c3d-000000000008
+"判断は後からなぜと聞かれたとき検索何回で根拠まで辿れる形にするか",project:memory_api,9b2e0000-1111-4a2b-9c3d-000000000006
 "tailscale funnelを使うとき何が要るか",project:rinka,4a200000-2026-4a2b-9c3d-000000000901
 "rinnkaの1ブロックあたりの呼び数の制限はどうなっているか",project:rinka,4a200000-2026-4a2b-9c3d-000000000905
 "rinkaの応答に入ってくるtab URLは何時点のものか",project:rinka,4a200000-2026-4a2b-9c3d-000000000906

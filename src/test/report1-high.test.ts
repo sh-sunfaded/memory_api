@@ -8,13 +8,10 @@
 // M11 (改訂4, 2026-11-24): edited の載せ替えは github: 由来の記憶に限る回帰を追加。
 import { afterAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { Effect } from "effect";
 import {
   ConflictError,
-  Db,
-  ServiceDefect,
   checkAndIncr,
-  correctMemoryFx,
+  correctMemory,
   db,
   handleGithubIssue,
   idempotencyKeys,
@@ -71,7 +68,7 @@ describe("H1: PATCH の楽観ロック (tx 外で読んだ版が古ければ 409
     const [before] = await db.select().from(memories).where(eq(memories.id, id)).limit(1);
     expect(before?.revision).toBe(1);
 
-    // Db を差し替え: tx 開始の直前に外界が1段更新を入れる。
+    // db を差し替え: tx 開始の直前に外界が1段更新を入れる。
     // pre-read (revision 1) と tx 内ロック (revision 2) の間に他の変更が
     // 通った状況を決定的に作る。
     let bumped = false;
@@ -93,21 +90,15 @@ describe("H1: PATCH の楽観ロック (tx 外で読んだ版が古ければ 409
       },
     });
 
-    const program = Effect.provideService(
-      correctMemoryFx(id, { reason: "後出の訂正", note: "stale-write検査" }, "test:h1"),
-      Db,
-      racingDb,
-    );
     let caught: unknown = null;
     try {
-      await Effect.runPromise(program);
+      // 素実装は dbx 差し替え (第4引数) で同じ状況を作る (ADR-0013 撤回に伴う読み替え)
+      await correctMemory(id, { reason: "後出の訂正", note: "stale-write検査" }, "test:h1", racingDb as typeof db);
     } catch (e) {
       caught = e;
     }
-    // tx 内の throw は ServiceDefect(cause) として失敗チャンネルに届く
-    expect(caught instanceof ServiceDefect).toBe(true);
-    expect((caught as ServiceDefect).cause instanceof ConflictError).toBe(true);
-    expect(((caught as ServiceDefect).cause as ConflictError).subtype).toBe("stale-write");
+    expect(caught instanceof ConflictError).toBe(true);
+    expect((caught as ConflictError).subtype).toBe("stale-write");
 
     // 本体は無傷: 外界が入れた1段だけが乗り、訂正は巻き戻っている
     const [after] = await db.select().from(memories).where(eq(memories.id, id)).limit(1);

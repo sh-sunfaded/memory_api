@@ -11,13 +11,13 @@ AIのための記憶API。決定・事実・制約・好み・TODOを、根拠�
 
 ## 成分
 
-- **API**: TypeScript + Hono（routing素体, ADR-0011。入力検査は Effect Schema v4、型は Schema に一本化、ADR-0008）。server本体は `api/[...path].ts` の1ファイル（self-contained、ADR-0007）
+- **API**: TypeScript + Hono（routing素体, ADR-0011。入力検査は zod、型は zod に一本化）。server本体は `api/[...path].ts` の1ファイル（self-contained、ADR-0007）。Effect 4 (Schema/service核) からの移行は 2026-11-24 に撤回し、zod + 素の実装へ戻した（ADR-0013）
 - **DB**: Neon PostgreSQL + pgvector（drizzle / テーブル: memories, memory_revisions, api_tokens, idempotency_keys, ratelimits, reference_logs）
 - **host**: Vercel（Node Functions, cron 2本: ttl-sweep毎時 / audit-export日次）
 - **書き口**: GitHub issueフォーム（`.github/ISSUE_TEMPLATE/memory.yml`）→ 同期bot（webhook, 片方向 GitHub→API）
 - **読み口**: MCP/Function Calling（`npm run mcp` で inputSchema 生成）と Slack /why
 - **埋め込み**: Gemini `gemini-embedding-001` → `api/embeddings.ts` adapterが1536次元に縮小してOpenAI型で供給（ADR-0007）
-- **test**: vitest 5 + @effect/vitest 4（M07e・ADR-0010。時刻依存の検査は `it.effect` + TestClock で決定的に）
+- **test**: vitest 5（埋め込みは決定論的なローカルモック `src/test/embedding-mock.ts` で検査。ADR-0010 の Effect 化は撤回、ADR-0013）
 
 ## セットアップ
 
@@ -61,7 +61,8 @@ EMBEDDING_API_KEY=<Geminiキー> EMBEDDING_MODEL=gemini-embedding-001 npm run db
 本番: **https://memoryapi-o9h1.vercel.app** （project: `apps-builder-lab/memory_api-o9h1`）
 
 - **ビルドステップなし**。repoにpushした形のままdeployする（ADR-0007）
-- **deployはGitHub連携のみ**: mainへのpushで自動ビルドされる。CLIで出す場合は Git ビルドの `vercel redeploy <deployment URL>` のみ使う。作業ツリーからの `vercel deploy` は、未pushのコミットと ignore 外の秘密値が同梱される事故 (2026-11-24) により**禁止**
+- **deployはGitHub連携のみ**: mainへのpushで自動ビルドされる。CLIで出す場合は Git ビルドの `vercel redeploy <deployment URL>` のみ使う。作業ツリーからの `vercel deploy` は、未pushのコミットと ignore 外の秘密値が同梱される事故 (2026-11-24) により**禁止**（事故の全容と再発防止は [ADR-0012](docs/adr/0012-deploy-github-integration-only.md)）
+- deploy 同梱物は `.vercelignore`（許可リスト形式）で api/・vercel.json・package.json に限定される（ADR-0012）
 - Environment Variables に `.env.example` の一式を設定（CRON_SECRET も）。Gemini運用時の埋め込み3点:
   - `EMBEDDING_API_KEY` = AI Studio (aistudio.google.com/apikey) で発行したキー（`AIza...`、ASCIIのみ）
   - `EMBEDDING_BASE_URL` = `https://<本番host>/api`（自deploymentのadapter）
@@ -137,7 +138,7 @@ SELECT count(*) FILTER (WHERE result_count=0)::float / count(*) FROM reference_l
 
 | status | 機械種（収まる先と値） | 意味 |
 | --- | --- | --- |
-| 400 | `title`: `validation` | 入力が Schema・規則検査に落ちる。`detail` は `{path, message}[]` 形 (M07b の契約更改。旧 zod issue 形とは非互換、ADR-0008) |
+| 400 | `title`: `validation` | 入力が zod 検査・規則検査に落ちる。`detail` は `{path, message}[]` 形 (第1報 L9 の契約。素の zod issue ではなく正規化したもの) |
 | 401 | `title`: `unauthorized` | トークンが無い/無効 |
 | 404 | `title`: `not-found` | 対象が無い (id の形式が違う場合も同じ扱い) |
 | 409 | `subtype`: `similar-actives` | 0.85超の近似 active 記憶がある (ADR-0004) |
@@ -149,7 +150,7 @@ SELECT count(*) FILTER (WHERE result_count=0)::float / count(*) FROM reference_l
 | 409 | `subtype`: `supersedes-scope-mismatch` | 置換対象が書込先と別 scope に属する |
 | 409 | `subtype`: `stale-write` | 読み取りの後に他の変更が通った (PATCH 楽観ロック) |
 | 429 | `title`: `rate-limit` | 読み取り/書込の窓を超えた |
-| 500 | `title`: `internal` / `effect-canary` | 内部エラー (detail には乗せずログへ。N-4) |
+| 500 | `title`: `internal` | 内部エラー (detail には乗せずログへ。N-4) |
 
 ## コード規約（lint で強制）
 
