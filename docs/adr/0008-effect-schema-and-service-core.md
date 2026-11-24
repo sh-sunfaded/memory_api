@@ -2,7 +2,7 @@
 
 - Status: accepted（2026-11-24）
 - Deciders: 設計対話 (owner), Vibe
-- 関連: ADR-0003 (Vercel/Neon/TS), ADR-0005 (evidence), ADR-0007 (single-file server)
+- 関連: ADR-0003 (Vercel/Neon/TS), ADR-0005 (evidence), ADR-0007 (single-file server), ADR-0009 (M07d の実際の形)
 
 ## Context
 
