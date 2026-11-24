@@ -254,7 +254,7 @@ describe("H4: GitHub bot はフォーム欄を読み、edited は同一記憶を
       type: "fact",
       scope: scope("m11"),
       title: "API経由の同じ根拠の記憶",
-      content: "edited がこれを掴まないことの検査 " + RUN,
+      content: "edited で載せ替えられない本文 " + RUN,
       evidence: [{ kind: "issue", ref: "https://github.com/sh-sunfaded/memory_api/issues/" + RUN + "-" + n }],
     }});
     expect(w.status).toBe(201);
@@ -264,13 +264,13 @@ describe("H4: GitHub bot はフォーム欄を読み、edited は同一記憶を
     }));
     expect(edited.ok).toBe(true);
     const em = edited.memory as { id: string; updated?: boolean };
-    // github: 由来の対応物が無いので新規作成へフォールバック (既存には触碰しない)
+    // github: 由来の対応物が無いので新規作成へフォールバック (既存には触れない)
     expect(em.updated).toBeUndefined();
     expect(em.id).not.toBe(w.json?.id);
 
     // API 経由で作った側は無傷のまま
     const [row] = await db.select().from(memories).where(eq(memories.id, w.json?.id)).limit(1);
-    expect(row?.content).toBe("編集がこれを掴まないことの検査 " + RUN);
+    expect(row?.content).toBe("edited で載せ替えられない本文 " + RUN);
     expect(row?.revision).toBe(1);
   });
 });
