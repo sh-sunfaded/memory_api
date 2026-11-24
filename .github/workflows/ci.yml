@@ -45,9 +45,13 @@ jobs:
 
       - id: install
         continue-on-error: true
+        # L10 (2026-11-25): package-lock.json を持つので npm ci で正確に当てる。
+        # 素の npm install は runner 側の npm が lockfile を再解決して書き換え、
+        # report step の checkout -B が汚れた作業ツリーで落ちる原因になる
+        # (run 45373901619: package-lock.json would be overwritten by checkout)。
         run: |
           set -o pipefail
-          npm install --no-audit --no-fund 2>&1 | tee install-output.txt
+          npm ci --no-audit --no-fund 2>&1 | tee install-output.txt
 
       - id: typecheck
         continue-on-error: true
