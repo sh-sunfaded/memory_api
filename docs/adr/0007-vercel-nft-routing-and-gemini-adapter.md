@@ -48,5 +48,5 @@
 ## Consequences
 
 - 以後の機能追加は api/[...path].ts に直接書く。42KB超の単一TSファイルは可読性コストとして受容する (deploy優先)。
-- Embedding provider交換時は adapterの写像先だけ変える (server本体・DB無 Borrowing)。
+- Embedding provider交換時は adapterの写像先だけ変える (server本体・DB無変更)。
   次元が1536から変わる時は schema変更 + 再埋め込みが必要 (仕様書§4/§7どおり)。
