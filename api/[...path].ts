@@ -38,6 +38,7 @@ import { createMiddleware } from "hono/factory";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import postgres from "postgres";
+import { waitUntil as vercelWaitUntil } from "@vercel/functions";
 
 // ===== schema (src/db/schema.ts) =====
 
@@ -432,6 +433,16 @@ export const hashToken = (secret: string): string => {
   return createHash("sha256").update(secret).digest("hex");
 }
 
+// L14 (改訂4, 2026-11-24): シークレット類の文字列比較は定数時間で行う。
+// 素の === は最初の不一致文字で抜けるので、正解の先頭部分から時間差で
+// 情報が洩れる。長さ差も比較時間に現れないよう SHA-256 を通してから
+// timingSafeEqual に掛ける (長さが揃うので crash も起きない)。
+export const safeEqual = (a: string, b: string): boolean => {
+  const ha = createHash("sha256").update(a, "utf8").digest();
+  const hb = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(ha, hb);
+}
+
 const RANK = { read: 1, write: 2, admin: 3 } as const;
 export type RoleT = keyof typeof RANK;
 
@@ -637,16 +648,41 @@ const dbA = <A>(f: (d: DbT) => Promise<A>): Effect.Effect<A, ServiceDefect, neve
     );
   });
 
-// M07d (2026-11-24): 埋め込みは一過性の失敗 (fetch のネットワーク系
-// TypeError / HTTP 5xx) だけを 150ms 待って 2 回まで再試行する。4xx は
-// 呼び出し側の依拠ミスなので繰り返さない。全体には EMBEDDING_TIMEOUT_MS
+// M12 (改訂4, 2026-11-24): Effect 側のタイムアウト遮断だけでは裏のクエリは
+// 進み続け、遮断で 500 を返した tx が DB 側では commit される (あるいは
+// 接続を握ったまま残る) 窓があった。書込み系 tx の先頭で SET LOCAL
+// statement_timeout を置き、DB 側にも同じ天井 (DB_TIMEOUT_MS) を効かせる。
+// SET LOCAL なので効果はこの tx に閉じ、プールへ返した接続には残らない。
+// SET の失敗は tx を「中断状態」にするので (M3 と同じ理由) SAVEPOINT で
+// 囲み、失敗時は Effect 側の遮断だけに頼る。
+const writeTx = async <T>(d: DbT, fn: (tx: TxT) => Promise<T>): Promise<T> => {
+  return d.transaction(async (tx) => {
+    const ms = dbTimeoutMs();
+    if (Number.isFinite(ms) && ms > 0) {
+      try {
+        await tx.transaction(async (sp) => {
+          await sp.execute(sql.raw("SET LOCAL statement_timeout = " + Math.floor(ms)));
+        });
+      } catch { /* GUC が効かない環境: Effect 側の遮断だけに頼る */ }
+    }
+    return fn(tx);
+  });
+};
+
+// M07d (2026-11-24): 埋め込みの一過性の失敗だけを待って 2 回まで再試行する。
+// 4xx は呼び出し側の依拠ミスなので繰り返さない。全体には EMBEDDING_TIMEOUT_MS
 // の天井が掛かる (fetch 内部の AbortSignal とは二重掛かり。N-6 検査は
 // 従来どおり reject する)。(ADR-0011 で素体を Hono へ戻した後も維持)
+// L15 (改訂4, 2026-11-24): 旧実装は 5xx 全部 (過負荷で 429 を返すGemini が
+// 5xx も併発させる場面を含む) と全 TypeError (コードのバグも混ざる) を
+// 再試行し、負荷を隠して伸ばしていた。再試行は HTTP 503 とネットワーク系
+// (undici の "fetch failed" 系 TypeError) だけに限り、待ちは 500ms に
+// 伸ばす (3回窓なので指数にはしない)。
 const embedTimeoutMs = (): number => Number(process.env.EMBEDDING_TIMEOUT_MS ?? "15000");
 
 const transientEmbedFailure = (cause: unknown): boolean =>
-  cause instanceof TypeError
-  || (cause instanceof Error && /HTTP 5\d\d/.test(cause.message));
+  (cause instanceof TypeError && /fetch/i.test(cause.message))
+  || (cause instanceof Error && /HTTP 503\b/.test(cause.message));
 
 const embedAOnce = (text: string): Effect.Effect<EmbeddingResult, ServiceDefect, never> =>
   Effect.gen(function* () {
@@ -663,7 +699,7 @@ const embedA = (text: string): Effect.Effect<EmbeddingResult, ServiceDefect, nev
       Effect.catchIf(
         (e): e is ServiceDefect =>
           left > 0 && e instanceof ServiceDefect && transientEmbedFailure(e.cause),
-        () => Effect.sleep(150).pipe(Effect.flatMap(() => attempt(left - 1))),
+        () => Effect.sleep(500).pipe(Effect.flatMap(() => attempt(left - 1))),
       ),
     );
   return attempt(2).pipe(
@@ -813,7 +849,7 @@ export const createMemoryFx = (
       ? new Date(now.getTime() + input.ttl_days * 86400000)
       : null;
 
-    return yield* dbA((d) => d.transaction(async (tx) => {
+    return yield* dbA((d) => writeTx(d, async (tx) => {
       // N-5, 2026-11-23: 並走で前段検査を抜けた場合の背後の窓。ここでも
       // 一意制約違反 (23505) が素の500にならないように検査して 409 を返す。
       if (input.id) {
@@ -954,7 +990,7 @@ export const correctMemoryFx = (
       if (near.length > 0) return yield* Effect.fail(new ConflictError("similar-actives", near));
     }
 
-    return yield* dbA((d) => d.transaction(async (tx) => {
+    return yield* dbA((d) => writeTx(d, async (tx) => {
       const [locked] = await tx.select().from(memories)
         .where(and(eq(memories.id, id), eq(memories.status, "active"))).limit(1)
         .for("update");
@@ -1011,7 +1047,7 @@ export const deleteMemoryFx = (
 ): Effect.Effect<MemoryRow, ServiceFail, never> =>
   Effect.gen(function* () {
     const now = new Date(yield* Clock.currentTimeMillis);
-    return yield* dbA((d) => d.transaction(async (tx) => {
+    return yield* dbA((d) => writeTx(d, async (tx) => {
       const [old] = await tx.select().from(memories)
         .where(eq(memories.id, id)).limit(1)
         .for("update");
@@ -1093,7 +1129,7 @@ export const restoreMemoryFx = (
       return yield* Effect.fail(new ConflictError("similar-actives", near));
     }
 
-    return yield* dbA((d) => d.transaction(async (tx) => {
+    return yield* dbA((d) => writeTx(d, async (tx) => {
       const [old] = await tx.select().from(memories)
         .where(eq(memories.id, id)).limit(1).for("update");
       if (!old) throw new ConflictError("target-missing", [], "対象が無い");
@@ -1394,11 +1430,15 @@ export const handleGithubIssue = async (payload: unknown): Promise<{ ok: boolean
   // active 記憶を PATCH に載せ替え、開き直りの新規作成 (409 と
   // memory:conflict ラベルの連発) を止める。対象が無い/activeでない時は
   // 従来どおり新規作成へ回す。
+  // M11 (改訂4, 2026-11-24): 同じ issue を根拠に挙げた別由来の記憶 (API 書込
+  // 等、created_by が github: 始まりでないもの) まで載し替え得たので、
+  // 対象はこの窓口が作った記憶 (created_by LIKE 'github:%') に限る。
   if (p.action === "edited") {
     const issueUrl = issue.html_url ?? "about:blank";
     const rows = await db.execute(sql`
       SELECT id, status FROM memories
       WHERE evidence @> ${JSON.stringify([{ kind: "issue", ref: issueUrl }])}::jsonb
+        AND created_by LIKE 'github:%'
       ORDER BY (status = 'active') DESC, created_at ASC
       LIMIT 1`);
     const [existing] = rows as unknown as Array<{ id: string; status: string }>;
@@ -1527,7 +1567,7 @@ export const ttlSweepFx = (): Effect.Effect<number, ServiceDefect, never> =>
     const victims = yield* dbA((d) => d.select().from(memories)
       .where(and(eq(memories.status, "active"), isNotNull(memories.expiresAt), lt(memories.expiresAt, now))));
     let expired = 0;
-    yield* dbA((d) => d.transaction(async (tx) => {
+    yield* dbA((d) => writeTx(d, async (tx) => {
       for (const victim of victims) {
         const [old] = await tx.select().from(memories)
           .where(and(eq(memories.id, victim.id), eq(memories.status, "active"))).limit(1)
@@ -1680,6 +1720,9 @@ const conflictOrError = (c: any, e: unknown) => {
 // 参照ログ（会計層の種）。応答を遅らせないよう waitUntil に載せる
 // N-3, 2026-11-23: 実行文脈外 (batch等) では waitUntil が無いので fire-and-forget になる。
 // 取りこぼしの実測は reference_logs 側との差分で今後拾う。
+// M13 (改訂4, 2026-11-24): handleWeb が @vercel/functions の waitUntil を
+// executionCtx として app.fetch へ渡すので、本番 (Vercel) では実際に載る。
+// ローカル (vitest/batch) では例外を握り潰して fire-and-forget のまま。
 const reflog = (c: any, kind: string, subject: string, scopeType: string, scopeId: string, query: string | null, resultCount: number) => {
   const p = db.insert(referenceLogs).values({
     kind, subject, scopeType, scopeId, query, resultCount,
@@ -1773,7 +1816,9 @@ app.post("/memory", requireWrite, async (c) => {
   if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
   const rules = writeRuleIssues(parsed.data);
   if (rules.length > 0) return problem(c, 400, "validation", rules);
-  const rate = await checkAndIncr(token.name, Number(process.env.RATE_LIMIT_PER_HOUR ?? "60"));
+  // L13 (改訂4, 2026-11-24): api_tokens.name には一意制約が無いので、窓の
+  // 区別は行の id (uuid) で取る。同名の別 token を別枠に数える。
+  const rate = await checkAndIncr("write:" + token.id, Number(process.env.RATE_LIMIT_PER_HOUR ?? "60"));
   if (!rate.allowed) return problem(c, 429, "rate-limit", "write rate exceeded");
 
   // 予行演習 (#5, M05): 保存せずに書込検査だけ通し、結果は 200 で返す。
@@ -1793,11 +1838,13 @@ app.post("/memory", requireWrite, async (c) => {
     }
   }
 
-  // H3 (第1報, 2026-11-24): キーは「token名#受領値」に scoped する
+  // H3 (第1報, 2026-11-24): キーは「token id#受領値」に scoped する
   // (旧実装は生値だったので、他人の token で Read するだけで他人の書込
   // 応答が覗けた)。再送の fast-path は従来どおり照会で返す。
+  // L13 (改訂4, 2026-11-24): api_tokens.name は一意でないので id (uuid) で
+  // 区別する。同名の別 token が互いのキャッシュを覗き合わない。
   const idemRaw = c.req.header("idempotency-key");
-  const idem = idemRaw ? token.name + "#" + idemRaw : null;
+  const idem = idemRaw ? token.id + "#" + idemRaw : null;
   if (idem) {
     const [cached] = await db.select().from(idempotencyKeys)
       .where(eq(idempotencyKeys.key, idem)).limit(1);
@@ -1823,7 +1870,7 @@ app.post("/memory/search", requireRead, async (c) => {
   const token = c.get("token");
   // N-2 (M04): 読み取りの窓。書込 (RATE_LIMIT_PER_HOUR) とは別枠。
   // M05: 窓は検索・一覧・履歴の読み全口で共有する (subject: read:<token>)。
-  const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  const readRate = await checkAndIncr("read:" + token.id, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
   if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
   const parsed = parseBody(SearchMemory)(await c.req.json().catch(() => null));
   if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
@@ -1835,7 +1882,7 @@ app.post("/memory/search", requireRead, async (c) => {
 // --- 一覧 (#3, M05): scope/type/status 絞り込み + ページ送り ---
 app.get("/memory", requireRead, async (c) => {
   const token = c.get("token");
-  const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  const readRate = await checkAndIncr("read:" + token.id, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
   if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
   const parsed = parseBody(ListQuery)({
     scope_type: c.req.query("scope_type") || undefined,
@@ -1872,7 +1919,7 @@ app.get("/memory", requireRead, async (c) => {
 app.get("/memory/context", requireRead, async (c) => {
   const token = c.get("token");
   // M4 (第1報, 2026-11-24): context も読み取りの窓の内側 (search/list/history と共有)。
-  const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  const readRate = await checkAndIncr("read:" + token.id, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
   if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
   const parsed = parseBody(ContextQuery)({
     scope: {
@@ -1893,7 +1940,7 @@ app.get("/memory/:id", requireRead, async (c) => {
   if (!isUuid(c.req.param("id"))) return problem(c, 404, "not-found");
   // M4 (第1報, 2026-11-24): :id も読み取りの窓の内側 (search/list/history と共有)。
   const token = c.get("token");
-  const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  const readRate = await checkAndIncr("read:" + token.id, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
   if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
   const [row] = await db.select().from(memories)
     .where(eq(memories.id, c.req.param("id"))).limit(1);
@@ -1908,7 +1955,7 @@ app.get("/memory/:id/history", requireRead, async (c) => {
   // H5 (第1報, 2026-11-24): 形式が違う id は DB に届けず 404。
   if (!isUuid(c.req.param("id"))) return problem(c, 404, "not-found");
   const token = c.get("token");
-  const readRate = await checkAndIncr("read:" + token.name, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
+  const readRate = await checkAndIncr("read:" + token.id, Number(process.env.READ_RATE_LIMIT_PER_HOUR ?? "240"));
   if (!readRate.allowed) return problem(c, 429, "rate-limit", "read rate limit exceeded");
   const parsed = parseBody(HistoryQuery)({
     limit: Number(c.req.query("limit") ?? 50),
@@ -1997,7 +2044,8 @@ app.post("/memory/:id/restore", requireAdmin, async (c) => {
 // --- cron（Vercel は GET で叩く; Authorization: Bearer CRON_SECRET） ---
 const cronGuard = createMiddleware<Env>(async (c, next) => {
   const secret = process.env.CRON_SECRET;
-  if (!secret || c.req.header("authorization") !== "Bearer " + secret) {
+  // L14 (改訂4, 2026-11-24): Bearer と CRON_SECRET の比較は定数時間で
+  if (!secret || !safeEqual(c.req.header("authorization") ?? "", "Bearer " + secret)) {
     return c.json({ title: "unauthorized" }, 401);
   }
   await next();
@@ -2069,11 +2117,27 @@ const readBody = async (req: any): Promise<Buffer | undefined> => {
   return chunks.length ? Buffer.concat(chunks) : undefined;
 }
 
+// M13 (改訂4, 2026-11-24): Hono の c.executionCtx は app.fetch の第3引数に
+// executionCtx 相当を渡したときだけ有効になる。1引数 fetch のままでは
+// reflog 内の c.executionCtx.waitUntil が毎回例外を吐き (reflog が握り潰す
+// ので壊れないが) 参照ログは fire-and-forget で、応答後に function が
+// 止まると書込みが失われ得た。@vercel/functions の waitUntil (Vercel
+// ランタイムの実行文脈から取る) をここで注入し、本番の waitUntil に
+// 実際に載せる。非 Vercel 実行 (ローカル vitest 等) では vercelWaitUntil が
+// 例外を吐くので握り潰し、従来どおり fire-and-forget に戻る (契約不変)。
+const honoExecutionCtx = {
+  waitUntil: (p: Promise<unknown>): void => {
+    try { vercelWaitUntil(p); } catch { /* 非 Vercel 実行: 載せられないので諦める */ }
+  },
+  passThroughOnException: (): void => {},
+  props: {} as Record<string, unknown>,
+};
+
 const handleWeb = async (request: Request): Promise<Response> => {
   try {
     const u = new URL(request.url);
     const stripped = stripApiPrefix(u.pathname);
-    if (stripped === u.pathname) return await app.fetch(request);
+    if (stripped === u.pathname) return await app.fetch(request, undefined, honoExecutionCtx);
     // /api/* 直呼びの正規化: query・headers・body は保全する
     const target = new URL(stripped + u.search, u.origin);
     const method = request.method.toUpperCase();
@@ -2083,7 +2147,7 @@ const handleWeb = async (request: Request): Promise<Response> => {
       // @ts-ignore duplex は undici のオプション
       init.duplex = "half";
     }
-    return await app.fetch(new Request(target, init));
+    return await app.fetch(new Request(target, init), undefined, honoExecutionCtx);
   } catch (e) {
     // N-4, 2026-11-23: detail に String(e) を乗せると内部情報が応答に出る。ログへ。
     console.error("handleWeb unhandled:", e);
@@ -2133,3 +2197,4 @@ const handler = async (req: any, res: any): Promise<Response | void> => {
 export default handler;
 
 export const config = { runtime: "nodejs" };
+
