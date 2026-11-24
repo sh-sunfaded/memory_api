@@ -150,8 +150,10 @@ const main = async () => {
   console.log("latency(ms) p50:", report.latency_ms.p50, "p95:", report.latency_ms.p95, "max:", report.latency_ms.max);
   if (misses.length > 0) console.log("misses:\n  " + misses.join("\n  "));
 
-  if (rows.length < 10) {
-    console.log("NOTE: 10件未満なので率は参考値。本戦は30件に育てる（ADR-0001）");
+  // L4 (第1報, 2026-11-24): README「30件以上でゲート判定」との食い違いを解消。
+  // ADR-0001 のとおりゲートは30件体制から効く (10件の暫定敷居は廃止)。
+  if (rows.length < 30) {
+    console.log("NOTE: 30件未満なので率は参考値。本戦は30件に育てる（ADR-0001）");
   } else {
     if (top1Rate < GATE_TOP1 || top3Rate < GATE_TOP3) {
       console.error("GATE FAILED: top1>=" + GATE_TOP1 + " top3>=" + GATE_TOP3);

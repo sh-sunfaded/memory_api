@@ -2,7 +2,9 @@ name: ci
 
 on:
   push:
-    branches: ["**"]
+    # L1 (問題報告書第1報, 2026-11-24): ci-reports ブランチの report push 自体は
+    # CI を起こさない (コミットメッセージの [skip ci] と二重安全)。
+    branches-ignore: ["ci-reports"]
 
 permissions:
   contents: write
@@ -44,6 +46,13 @@ jobs:
           set -o pipefail
           npx tsc --noEmit 2>&1 | tee typecheck-output.txt
 
+      # L6 (第1報): 書式規約 (function 宣言禁止 / interface 禁止) を lint で強制。
+      - id: lint
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          npx eslint . 2>&1 | tee lint-output.txt
+
       - id: db
         continue-on-error: true
         run: |
@@ -58,7 +67,7 @@ jobs:
           echo "exit=$code" >> "$GITHUB_OUTPUT"
           exit 0
 
-      - name: report (結果を repo にコミットして外から読めるようにする)
+      - name: report (結果は ci-reports 専用ブランチへ。main の履歴には積まない)
         if: always()
         run: |
           sha=$(git rev-parse HEAD)
@@ -68,6 +77,7 @@ jobs:
             echo "- run: $GITHUB_RUN_ID (attempt $GITHUB_RUN_ATTEMPT)"
             echo "- install: ${{ steps.install.outcome }}"
             echo "- typecheck: ${{ steps.typecheck.outcome }}"
+            echo "- lint: ${{ steps.lint.outcome }}"
             echo "- db: ${{ steps.db.outcome }}"
             echo "- tests exit: ${{ steps.tests.outputs.exit }}"
             echo
@@ -78,6 +88,10 @@ jobs:
             echo "## typecheck tail"
             echo '```'
             tail -c 8000 typecheck-output.txt 2>/dev/null || echo "(no output)"
+            echo '```'
+            echo "## lint tail"
+            echo '```'
+            tail -c 4000 lint-output.txt 2>/dev/null || echo "(no output)"
             echo '```'
             echo "## db tail"
             echo '```'
@@ -90,9 +104,21 @@ jobs:
           } > "ci-report/$sha.md"
           git config user.name "ci-reporter"
           git config user.email "actions@users.noreply.github.com"
+          # L1 (第1報): main のコミットの約半分が ci: report になるのを止める。
+          # レポートは ci-reports ブランチの先端に1ファイルずつ足す。
+          mv "ci-report/$sha.md" "/tmp/report-$sha.md"
+          if git rev-parse -q --verify origin/ci-reports >/dev/null 2>&1; then
+            git fetch origin ci-reports
+            git checkout -B ci-reports origin/ci-reports
+          else
+            git checkout --orphan ci-reports
+            git rm -rf --cached -q . 2>/dev/null || true
+          fi
+          mkdir -p ci-report
+          mv "/tmp/report-$sha.md" "ci-report/$sha.md"
           git add ci-report
           git commit -m "ci: report for ${sha:0:7} [skip ci]" || echo "nothing to commit"
-          git push origin "HEAD:${GITHUB_REF_NAME}" || echo "report push failed (先行コミットの可能性)"
+          git push origin HEAD:refs/heads/ci-reports || echo "report push failed (先行コミットの可能性)"
 
       - name: verdict
         if: always()
@@ -100,10 +126,11 @@ jobs:
           fail=0
           [ "${{ steps.install.outcome }}" = "success" ] || fail=1
           [ "${{ steps.typecheck.outcome }}" = "success" ] || fail=1
+          [ "${{ steps.lint.outcome }}" = "success" ] || fail=1
           [ "${{ steps.db.outcome }}" = "success" ] || fail=1
           [ "${{ steps.tests.outputs.exit }}" = "0" ] || fail=1
           if [ "$fail" = "1" ]; then
-            echo "CI FAILED (see ci-report/)"
+            echo "CI FAILED (see ci-reports branch)"
             exit 1
           fi
           echo "CI PASSED"

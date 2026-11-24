@@ -70,7 +70,7 @@ vercel deploy --prod
   - `EMBEDDING_API_KEY` = AI Studio (aistudio.google.com/apikey) で発行したキー（`AIza...`、ASCIIのみ）
   - `EMBEDDING_BASE_URL` = `https://<本番host>/api`（自deploymentのadapter）
   - `EMBEDDING_MODEL` = `gemini-embedding-001`（1536次元でvector(1536)と一致）
-- `vercel.json` の crons が自動で登録される。functions設定は `api/*.ts` / maxDuration 60 / memory 1024
+- `vercel.json` の crons が自動で登録される。functions設定は `api/*.ts` / maxDuration 60 / memory 1024（ADR-0003 注記参照）
 
 ## bots
 
@@ -134,7 +134,33 @@ SELECT count(*) FILTER (WHERE result_count=0)::float / count(*) FROM reference_l
 - type=constraint はTTL禁止、type=todo はTTL必須（仕様書 §5.1）
 - 削除は admin（人間）のみ。削除しても snapshot は残る
 
+## エラー型一覧
+
+エラー応答の `type` はこの一覧を指す（問題報告書第1報 L3、2026-11-24）。機械種は `title`、追加文脈は `detail` に入る。
+
+| status | title (機械種) | 意味 |
+| --- | --- | --- |
+| 400 | `validation` | 入力が Schema・規則検査に落ちる |
+| 401 | `unauthorized` | トークンが無い/無効 |
+| 404 | `not-found` | 対象が無い (id の形式が違う場合も同じ扱い) |
+| 409 | `similar-actives` | 0.85超の近似 active 記憶がある (ADR-0004) |
+| 409 | `duplicate-id` | 明示 id の衝突 |
+| 409 | `target-not-active` / `target-missing` | 訂正・削除・復活の対象が active でない / 無い |
+| 409 | `invalid-transition` | status に対して不許可のイベント (仕様書 §3.2) |
+| 409 | `superseder-active` | 置換連鎖のどこかに active な後継が残る |
+| 409 | `supersedes-target-not-active` | 置換対象が active でない |
+| 409 | `supersedes-scope-mismatch` | 置換対象が書込先と別 scope に属する |
+| 409 | `stale-write` | 読み取りの後に他の変更が通った (PATCH 楽観ロック) |
+| 429 | `rate-limit` | 読み取り/書込の窓を超えた |
+| 500 | `internal` / `effect-canary` | 内部エラー (detail には乗せずログへ。N-4) |
+
+## コード規約（lint で強制）
+
+- **function 宣言は使わない。`const` のアロー関数で書く**（ESLint `func-style`）
+- **interface は使わない。`type` で書く**（ESLint `@typescript-eslint/consistent-type-definitions`）
+
+CI (`npx eslint .`) が `api/**` と `src/**` の TypeScript に適用する（問題報告書第1報 L6、2026-11-24）。出典は tech-profile 2026-11-20 のコミット是正。
+
 ## License
 
 MPL-2.0
-

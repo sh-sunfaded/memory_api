@@ -43,7 +43,8 @@ const toGemini1536 = async (key: string, model: string, text: string): Promise<n
   return out;
 }
 
-export default async (req: any, res: any) => {
+// L7 (第1報, 2026-11-24): 名前付き handler にしてから default export する。
+const handler = async (req: any, res: any) => {
   // 契約の二重安全策 (2026-11 本番実測: legacy (req, res) が実際に届く)
   const isWeb = typeof req?.arrayBuffer === "function" && typeof res?.end !== "function";
   const respond = (status: number, body: unknown) => {
@@ -94,4 +95,7 @@ export default async (req: any, res: any) => {
     return respond(502, { error: { message: e instanceof Error ? e.message : String(e), type: "invalid_request_error" } });
   }
 }
+
+export default handler;
+
 export const config = { runtime: "nodejs" };

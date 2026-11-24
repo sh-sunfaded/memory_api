@@ -1543,9 +1543,13 @@ export const auditExport = async (): Promise<number> => {
 
 export const app = new Hono<Env>();
 
+// L3 (第1報, 2026-11-24): type には実在しない仮ドメイン (memory.example) を
+// 返さず、README のエラー型一覧を指すidentifier URL を返す。機械種は title。
+const ERRORS_DOC_URL = "https://github.com/sh-sunfaded/memory_api/blob/main/README.md#エラー型一覧";
+
 const problem = (c: any, status: number, type: string, detail?: unknown) => {
   return c.json({
-    type: "https://memory.example/errors/" + type,
+    type: ERRORS_DOC_URL,
     title: type,
     status,
     detail: detail ?? null,
@@ -1616,7 +1620,7 @@ const nextActionsFor = (subtype: string, candidates: unknown[]): Array<Record<st
 const conflictOrError = (c: any, e: unknown) => {
   if (e instanceof ConflictError) {
     return c.json({
-      type: "https://memory.example/errors/similar-memories",
+      type: ERRORS_DOC_URL,
       title: "similar memories exist",
       status: 409,
       detail: "近い記憶が既に存在する。supersedes か confirm を使うか、内容を変えて再提出せよ (§5.1)",
@@ -1716,9 +1720,6 @@ app.get("/healthz/effect-probe", requireRead, async (c) => {
     return problem(c, 500, "effect-canary", "db probe failed (see logs)");
   }
 });
-
-// --- 診断: env変数の「有無」だけ返す(値は返さない)。検収が済んだら削る ---
-
 
 app.onError((e, c) => conflictOrError(c, c.error ?? e));
 
@@ -1998,10 +1999,10 @@ app.post("/hooks/slack", async (c) => {
 //
 // 2026-11-22 実測(確定):
 //  - 関数は legacy (req, res) 契約で呼ばれる(web前提では res.end されない)。
-//  - rewrite が関数に渡すのは「宛先path」とも「元のpath」とも取れる(docs/実測が割れる)。
-//    そこで rewrites は /(.*) -> /api/$1 と「path を宛先に埋め込む」形にし、
-//    ここでは /api prefix を剥ぐ正規化だけ行う。どちらの意味論でも
-//    同一の routing に落ちる (v0.3 の素のパスがそのまま app に届く)。
+//  - rewrite は ADR-0007 実測確定の「定数destination」1本
+//    ( {"source":"/(.*)", "destination":"/api/catchall"} )。関数には「元のpath」が
+//    届く (本番canary実測) なので、ここでは /api prefix を剥ぐ正規化だけを行い、
+//    v0.3 の素のパスがそのまま app に届く。
 
 const stripApiPrefix = (pathname: string): string => {
   if (pathname === "/api") return "/";
@@ -2044,13 +2045,15 @@ const handleWeb = async (request: Request): Promise<Response> => {
     // N-4, 2026-11-23: detail に String(e) を乗せると内部情報が応答に出る。ログへ。
     console.error("handleWeb unhandled:", e);
     return Response.json(
-      { type: "https://memory.example/errors/internal", title: "internal", status: 500, detail: null },
+      { type: ERRORS_DOC_URL, title: "internal", status: 500, detail: null },
       { status: 500 },
     );
   }
 }
 
-export default async (req: any, res: any): Promise<Response | void> => {
+// L7 (第1報, 2026-11-24): Vercel のログとスタックトレースで名が出るよう
+// 名前付きの handler にしてから default export する。
+const handler = async (req: any, res: any): Promise<Response | void> => {
   const isWeb = typeof req?.arrayBuffer === "function" && typeof res?.end !== "function";
   if (isWeb) return handleWeb(req as unknown as Request);
 
@@ -2083,5 +2086,7 @@ export default async (req: any, res: any): Promise<Response | void> => {
   });
   res.end(Buffer.from(await response.arrayBuffer()));
 }
+
+export default handler;
 
 export const config = { runtime: "nodejs" };
