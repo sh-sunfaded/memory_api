@@ -1,7 +1,31 @@
-q,expected_id
-"デプロイ先をなぜVercelにしたのか",3f9a2b7c-1111-4a2b-9c3d-000000000001
-"書き口と正本の分担はどうなっているか",3f9a2b7c-1111-4a2b-9c3d-000000000002
-"同じ内容の記憶を書こうとしたときの挙動は",3f9a2b7c-1111-4a2b-9c3d-000000000003
-"顧客の個人情報を記憶に書いてよいか",5c1d0000-1111-4a2b-9c3d-000000000004
-"根拠 evidence に求められる形式は",3f9a2b7c-1111-4a2b-9c3d-000000000005
-"埋め込みモデルはどう管理するか",7a4f0000-1111-4a2b-9c3d-000000000007
+q,scope,expected_id
+"デプロイ先をなぜVercelにしたのか",project:memory_api,3f9a2b7c-1111-4a2b-9c3d-000000000001
+"書き口と正本の分担はどうなっているか",project:memory_api,3f9a2b7c-1111-4a2b-9c3d-000000000002
+"同じ内容の記憶を書こうとしたときの挙動は",project:memory_api,3f9a2b7c-1111-4a2b-9c3d-000000000003
+"顧客の個人情報を記憶に書いてよいか",project:memory_api,5c1d0000-1111-4a2b-9c3d-000000000004
+"根拠 evidence に求められる形式は",project:memory_api,3f9a2b7c-1111-4a2b-9c3d-000000000005
+"埋め込みモデルはどう管理するか",project:memory_api,7a4f0000-1111-4a2b-9c3d-000000000007
+"PATCH /memory/:id のリクエスト形はどうなっているか",project:memory-api,4a200000-2026-4a2b-9c3d-000000000954
+"decisionタイプの記憶には何が必須か",project:memory-api,4a200000-2026-4a2b-9c3d-000000000955
+"goldenクエリは何問に育てる予定か",project:memory_api,c0de0000-1111-4a2b-9c3d-000000000008
+"tailscale funnelを使うとき何が要るか",project:rinka,4a200000-2026-4a2b-9c3d-000000000901
+"rinnkaの1ブロックあたりの呼び数の制限はどうなっているか",project:rinka,4a200000-2026-4a2b-9c3d-000000000905
+"rinkaの応答に入ってくるtab URLは何時点のものか",project:rinka,4a200000-2026-4a2b-9c3d-000000000906
+"SPAで押したい要素が見つからないときどう探すか",project:rinka,4a200000-2026-4a2b-9c3d-000000000907
+"YouTubeの動画を開くときは何を起点にすると確実か",project:rinka,4a200000-2026-4a2b-9c3d-000000000908
+"AMOの審査でデータ収集の申告はどうするか",project:rinka,4a200000-2026-4a2b-9c3d-000000000903
+"gakumasのDRMは何でできているのか",project:gakumas-wine,4a200000-2026-4a2b-9c3d-00000000090b
+"mailslot暗号の鍵はどうやって漏れるのか",project:gakumas-wine,4a200000-2026-4a2b-9c3d-00000000090d
+"雪月花の3本はどこまで検証されて公開済みか",project:yukigetsuka-tools,4a200000-2026-4a2b-9c3d-000000000911
+"リリース検収で何を機械的に確認するか",project:yukigetsuka-tools,4a200000-2026-4a2b-9c3d-000000000914
+"野花の記法の現行の正本はどの版で何色か",project:wildflower-notation,4a200000-2026-4a2b-9c3d-000000000915
+"野花の記法で本文のコントラストは何以上にするか",project:wildflower-notation,4a200000-2026-4a2b-9c3d-000000000916
+"skill本体の実行はどこから走らせることになっているか",project:productivity-skills,4a200000-2026-4a2b-9c3d-000000000919
+"λ LisTSは何で実装され、依存はどうか",project:lists-language,4a200000-2026-4a2b-9c3d-000000000920
+"末尾再帰最適化の扱いはどうなっているか",project:lists-language,4a200000-2026-4a2b-9c3d-000000000921
+"採決で蛍光系と深緑はどうなったか",project:misuzu-veil-css,4a200000-2026-4a2b-9c3d-000000000925
+"Zuseのドンキー文の読みはどう解決されるか",project:german-interpreter,4a200000-2026-4a2b-9c3d-00000000092b
+"NPUがlspciで見えるときの注意点は",project:devhost-laptop,4a200000-2026-4a2b-9c3d-00000000092f
+"xfce-boxとx11dockerの違いは何か",project:xfce-box,4a200000-2026-4a2b-9c3d-000000000932
+"contrastのホーム画面の役割はどういう捉え方か",project:contrast-template,4a200000-2026-4a2b-9c3d-000000000935
+"副業で読み取り専用MCPコネクタ構築の料金はいくらか",project:ai-security-contracting,4a200000-2026-4a2b-9c3d-000000000938
