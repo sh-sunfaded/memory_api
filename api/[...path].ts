@@ -272,6 +272,19 @@ export const writeRuleIssues = (v: WriteMemoryInput): ValidationIssue[] => {
   return issues;
 }
 
+// M7 (2026-11-24): as_of の暦妥当性 (旧 zod .datetime() の「実在する日付」検査の復元)。
+// new Date() は 2026-02-30 を 3/2 に正規化してしまうので、Date.UTC ではなく成分で検査する。
+export const isValidIsoTimestamp = (s: string): boolean => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?Z$/u.exec(s);
+  if (!m) return false;
+  const [year, month, day, hour, minute, second] =
+    [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])];
+  if (month < 1 || month > 12 || day < 1) return false;
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return day <= daysInMonth && hour <= 23 && minute <= 59 && second <= 59;
+};
+
 export const SearchMemory = Schema.Struct({
   scope: Scope,
   q: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2000)),
@@ -279,8 +292,18 @@ export const SearchMemory = Schema.Struct({
   trust: Schema.Array(Schema.Literals(["verified", "provisional", "external"])).check(Schema.isMinLength(1))
     .pipe(Schema.withDecodingDefaultKey(Effect.succeed(["verified", "provisional"] as const))),
   // ISO8601。監査再現用近似 (§5.2)。zod の .datetime() と同じ T/Z 形に限る
+  // M7 (2026-11-24 報告書): 暦の実在まで検査する。形だけだと 2026-02-30 が
+  // 3/2 にずれて静かに検索され、2026-13-01 は Invalid Date で 500 になる
+  // (旧 zod .datetime() は両方400だった)。makeFilter の失敗形には path: []
+  // が要る (effect 4.0.0 で path 無しは Formatter が落ちる、実測)。
   as_of: Schema.optional(
-    Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/u)),
+    Schema.String.check(
+      Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/u),
+      Schema.makeFilter((s) =>
+        isValidIsoTimestamp(s)
+          ? undefined
+          : { path: [], issue: "calendar-invalid (not a real UTC datetime)" }),
+    ),
   ),
   limit: Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: 50 }))
     .pipe(Schema.withDecodingDefaultKey(Effect.succeed(10))),
@@ -1460,7 +1483,8 @@ app.get("/healthz", async (c) => {
 // ===== M07a canary (Effect 4, 2026-11-23): 全面移行前の実装・bundle化・コールドスタート実測用 =====
 // 目的は3点を本番1発で測ること: (1) vercel NFT が node_modules の effect を bundle
 // するか、(2) module scope 副作用ゼロ (lazy proxy) の性質を effect import が壊さないか、
-// (3) Effect.runPromise の起動コスト。本体移行 (M07c〜M07e) 完了後に削除する。
+// (3) Effect.runPromise の起動コスト。削除は M07e 完了後 (2026-11-24 報告書M8/M10:
+// read認証と固定文言を付して、本番計測の採取まで延命する)。
 
 const effectProbeProgram = Effect.gen(function* () {
   // Clock (Context.Reference) 経由の時刻。Date.now の直接呼び出しは使わない。
@@ -1482,12 +1506,15 @@ const effectProbeProgram = Effect.gen(function* () {
   };
 });
 
-app.get("/healthz/effect-probe", async (c) => {
+// 2026-11-24 (報告書M8): 無認証で db に触り、例外文面を detail に載せる形は
+// N-4 (例外の中身を応答に出さない) と衝突するため、read認証と固定文言に直した。
+app.get("/healthz/effect-probe", requireRead, async (c) => {
   try {
     const probe = await Effect.runPromise(effectProbeProgram);
     return c.json(probe);
   } catch (e) {
-    return problem(c, 500, "effect-canary", e instanceof Error ? e.message : String(e));
+    console.error("effect-probe db error:", e);
+    return problem(c, 500, "effect-canary", "db probe failed (see logs)");
   }
 });
 
