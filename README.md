@@ -60,13 +60,8 @@ EMBEDDING_API_KEY=<Geminiキー> EMBEDDING_MODEL=gemini-embedding-001 npm run db
 
 本番: **https://memoryapi-o9h1.vercel.app** （project: `apps-builder-lab/memory_api-o9h1`）
 
-- **ビルドステップなし**。repoにpushした形のままdeployする（ADR-0007）:
-
-```bash
-vercel link --yes --project memory_api-o9h1
-vercel deploy --prod
-```
-
+- **ビルドステップなし**。repoにpushした形のままdeployする（ADR-0007）
+- **deployはGitHub連携のみ**: mainへのpushで自動ビルドされる。CLIで出す場合は Git ビルドの `vercel redeploy <deployment URL>` のみ使う。作業ツリーからの `vercel deploy` は、未pushのコミットと ignore 外の秘密値が同梱される事故 (2026-11-24) により**禁止**
 - Environment Variables に `.env.example` の一式を設定（CRON_SECRET も）。Gemini運用時の埋め込み3点:
   - `EMBEDDING_API_KEY` = AI Studio (aistudio.google.com/apikey) で発行したキー（`AIza...`、ASCIIのみ）
   - `EMBEDDING_BASE_URL` = `https://<本番host>/api`（自deploymentのadapter）
