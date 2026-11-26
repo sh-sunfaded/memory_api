@@ -15,7 +15,7 @@ AIのための記憶API。決定・事実・制約・好み・TODOを、根拠�
 - **DB**: Neon PostgreSQL + pgvector（drizzle / テーブル: memories, memory_revisions, api_tokens, idempotency_keys, ratelimits, reference_logs）
 - **host**: Vercel（Node Functions, cron 2本: ttl-sweep毎時 / audit-export日次）
 - **書き口**: GitHub issueフォーム（`.github/ISSUE_TEMPLATE/memory.yml`）→ 同期bot（webhook, 片方向 GitHub→API）
-- **読み口**: MCP/Function Calling（`npm run mcp` で inputSchema 生成）と Slack /why
+- **読み口**: MCP（`POST /mcp`、streamable HTTP 2025-06-18・stateless、ADR-0014。工具4本の広告は server 本体が正本で、`npm run mcp` で tools.json をも生成）と Slack /why
 - **埋め込み**: Gemini `gemini-embedding-001` → `api/embeddings.ts` adapterが1536次元に縮小してOpenAI型で供給（ADR-0007）
 - **test**: vitest 5（埋め込みは決定論的なローカルモック `src/test/embedding-mock.ts` で検査。ADR-0010 の Effect 化は撤回、ADR-0013）
 
@@ -83,6 +83,14 @@ EMBEDDING_API_KEY=<Geminiキー> EMBEDDING_MODEL=gemini-embedding-001 npm run db
 1. Slack App で slash command `/why` を作る → Request URL: `https://memoryapi-o9h1.vercel.app/hooks/slack`
 2. Signing Secret = SLACK_SIGNING_SECRET
 
+### MCP（AI工具口, ADR-0014）
+
+1. endpoint: `POST https://memoryapi-o9h1.vercel.app/mcp`。streamable HTTP 改訂 2025-06-18・stateless（セッション発行なし・GET は 405・通知は 202）
+2. 認証: `Authorization: Bearer <token>`（RBAC は階層実装なので、write 権 1 本で読み書き両方の工具が使える）
+3. 工具4本: `memory_search` / `memory_context` / `memory_write`（dry_run・idempotency_key 対応）/ `memory_correct`（訂正対象 `id` が必須）。広告 (tools/list) と `mcp/tools.json` は server 本体の `buildMcpTools` が単一正本
+4. tools/call の実行は内部転送で既存ルートを回すため、rate limit の窓と reference_logs の計上が MCP 経由でもそのまま載る。書込で 409 になった場合は `isError: true` で candidates/next_actions ごと工具結果に返る
+5. Custom MCP Connector への登録: API Token 認証で上記 URL と write 権トークンを設定（さくら cutover 時は URL 差し替えのみ）
+
 ## 動作確認
 
 ```bash
@@ -101,6 +109,14 @@ curl -X POST https://memoryapi-o9h1.vercel.app/memory/search \
 # 前提の要約（制約+決定）
 curl "https://memoryapi-o9h1.vercel.app/memory/context?scope_id=memory_api" \
   -H "Authorization: Bearer $TOKEN"
+
+# MCP (ADR-0014): initialize → tools/list → tools/call
+curl -X POST https://memoryapi-o9h1.vercel.app/mcp \
+  -H "Authorization: Bearer $TOKEN" -H "content-type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}'
+curl -X POST https://memoryapi-o9h1.vercel.app/mcp \
+  -H "Authorization: Bearer $WRITE_TOKEN" -H "content-type: application/json" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_search","arguments":{"scope":{"type":"project","id":"memory_api"},"q":"なぜNeonなのか"}}}'
 ```
 
 ## golden評価（Neonブランチで）

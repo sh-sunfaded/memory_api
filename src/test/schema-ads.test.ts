@@ -2,13 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 // H6 (2026-11-24 報告書): MCP inputSchema の null広告が実行時の受理と
-// 一致することを往復で固定する (export.ts の広告正直化の回帰検査)。
+// 一致することを往復で固定する (広告正直化の回帰検査)。
 // H7 (改訂4, 2026-11-24): 全 anyOf が配列形であることを固定する。
+// ADR-0014 (2026-11-26): 広告の正本は server 本体 (api/[...path].ts) に移り、
+// ここでの実行時受理の照合対象も工具引き数スキーマ (McpWriteArgs /
+// McpCorrectArgs。idempotency_key と correct の id を含む) に更新した。
 // zod 戻し (ADR-0013) に伴い、実行時の受理は素の parseBody で問う。
 import { describe, expect, it } from "vitest";
-import { z } from "zod";
 import { buildTools } from "../mcp/export";
-import { ContextQuery, CorrectMemory, SearchMemory, WriteMemory, parseBody } from "../../api/[...path]";
+import {
+  ContextQuery, McpCorrectArgs, McpWriteArgs, SearchMemory, WriteMemory, parseBody,
+} from "../../api/[...path]";
 
 const advertisesNull = (node: unknown, depth = 0): boolean => {
   if (depth > 8 || node === null || typeof node !== "object") return false;
@@ -35,18 +39,15 @@ const everyAnyOfIsArray = (node: unknown, depth = 0): boolean => {
 const searchBase = { q: "x", scope: { type: "project", id: "x" } };
 const contextBase = { scope: { type: "project", id: "x" } };
 const writeBase = { type: "fact", scope: { type: "project", id: "x" }, title: "t", content: "c" } as Record<string, unknown>;
-const correctBase = { id: "00000000-0000-0000-0000-000000000000" } as Record<string, unknown>;
-
-// WriteMemory は superRefine 付き ZodEffects なので内側の ZodObject を取り出す
-// (export.ts の writeTool と同じ形。広告からは id を抜く)。
-const WriteMemoryObject = (WriteMemory as unknown as { _def: { schema: z.ZodObject<z.ZodRawShape> } })._def.schema;
-const writeTool = WriteMemoryObject.omit({ id: true }) as unknown as Parameters<typeof parseBody>[0];
+// ADR-0014: correct は id 必須 + 空訂正拒否の superRefine を持つので、
+// null 探針の基底には id と有効な訂正欄 (title) を1つ乗せる。
+const correctBase = { id: "00000000-0000-0000-0000-000000000000", title: "t" } as Record<string, unknown>;
 
 const schemaOf: Record<string, unknown> = {
   memory_search: SearchMemory,
   memory_context: ContextQuery,
-  memory_write: writeTool,
-  memory_correct: CorrectMemory,
+  memory_write: McpWriteArgs,
+  memory_correct: McpCorrectArgs,
 };
 const baseOf: Record<string, Record<string, unknown>> = {
   memory_search: searchBase as Record<string, unknown>,
@@ -60,7 +61,7 @@ const acceptsNull = (schema: unknown, base: Record<string, unknown>, key: string
   return r.success;
 };
 
-describe("H6/H7: MCP 広告と実行時の整合 (zod版)", () => {
+describe("H6/H7: MCP 広告と実行時の整合 (ADR-0014 工具引き数スキーマ版)", () => {
   it("全ツール・全項目で 広告(null可) == 実行時(null受理)", () => {
     const tools = buildTools();
     expect(tools.length).toBe(4);
@@ -75,25 +76,24 @@ describe("H6/H7: MCP 広告と実行時の整合 (zod版)", () => {
     }
   });
 
-  it("write: ttl_days はnull広告どおり受理、reason/supersedes は広告せず拒否", () => {
+  it("write: ttl_days はnull広告どおり受理、reason/supersedes/idempotency_key は広告せず拒否", () => {
     const tools = buildTools();
     const write = tools.find((t) => t.name === "memory_write")!;
     const props = write.inputSchema.properties as Record<string, unknown>;
     expect(advertisesNull(props.ttl_days)).toBe(true);
-    expect(advertisesNull(props.reason)).toBe(false);
-    expect(advertisesNull(props.supersedes)).toBe(false);
-    expect(acceptsNull(schemaOf.memory_write, writeBase, "ttl_days")).toBe(true);
-    expect(acceptsNull(schemaOf.memory_write, writeBase, "reason")).toBe(false);
-    expect(acceptsNull(schemaOf.memory_write, writeBase, "supersedes")).toBe(false);
+    for (const key of ["reason", "supersedes", "idempotency_key"]) {
+      expect(advertisesNull(props[key])).toBe(false);
+      expect(acceptsNull(schemaOf.memory_write, writeBase, key)).toBe(false);
+    }
   });
 
-  it("correct: reason/ttl_days はnull受理、title/content/note/evidence は拒否", () => {
+  it("correct: reason/ttl_days はnull受理、id/title/content/note/evidence は拒否", () => {
     const tools = buildTools();
     const correct = tools.find((t) => t.name === "memory_correct")!;
     const props = correct.inputSchema.properties as Record<string, unknown>;
     expect(advertisesNull(props.reason)).toBe(true);
     expect(advertisesNull(props.ttl_days)).toBe(true);
-    for (const key of ["title", "content", "note", "evidence"]) {
+    for (const key of ["id", "title", "content", "note", "evidence"]) {
       expect(advertisesNull(props[key])).toBe(false);
       expect(acceptsNull(schemaOf.memory_correct, correctBase, key)).toBe(false);
     }

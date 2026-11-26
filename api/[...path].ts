@@ -23,6 +23,7 @@
 //   memories ← src/lib/memories.ts
 //   github ← src/bots/github.ts / slack ← src/bots/slack.ts
 //   crons ← src/cron/ttl-sweep.ts + src/cron/audit-export.ts
+//   mcp tools + endpoint ← src/mcp/export.ts (工具広告の正本) + /mcp ルート (ADR-0014)
 //   routes ← src/api/app.ts / handler ← src/entry.ts
 //
 // 【Effect撤回 (ADR-0013, 2026-11-24)】2026-11-23 に Effect 4 (Schema +
@@ -41,6 +42,7 @@ import { Hono } from "hono";
 import type { Context } from "hono";
 import postgres from "postgres";
 import { z } from "zod";
+import { zodToJsonSchema } from "zod-to-json-schema";
 import { waitUntil as vercelWaitUntil } from "@vercel/functions";
 
 // ===== schema (src/db/schema.ts) =====
@@ -1810,6 +1812,349 @@ app.post("/hooks/slack", async (c) => {
   const slackRate = await checkAndIncr("hook:slack", Number(process.env.HOOK_RATE_LIMIT_PER_HOUR ?? "60"));
   if (!slackRate.allowed) return c.json({ title: "rate-limit" }, 429);
   return c.json(await handleSlack(raw));
+});
+
+// ===== MCP tools 広告 + endpoint (src/mcp/export.ts 相当, ADR-0014, 2026-11-26) =====
+//
+// 【経緯】改善案#27。Vibe Work の Custom MCP Connector から本 API を工具として
+// 呼べるようにする。設計の正本は Canvas「memory_api MCPコネクタ設計書 v0.1」
+// (2026-11-26採決: 読み書き両方・実装方式は案B・現Vercel URLで登録)。
+//
+// 【案B (SDK無しの手書き最小MCP)】ADR-0013 (素朴な構成) と整合し、rinka
+// (mcp.ts) と同じ方式で接続相手 (Vibe Work) との実機実績 (2026-11-22/23) を
+// 踏襲する。streamable HTTP 改訂 2025-06-18 のこの用途での要件は
+// initialize / ping / tools/list / tools/call / 通知202 / JSON-RPC エラー
+// だけなので、SDK に頼らず1節で書く。
+//
+// 【工具広告の単一正本】tools/list (POST /mcp) と mcp/tools.json (npm run mcp,
+// src/mcp/export.ts) が同じ物を返すよう、広告の生成は server 本体 (ここ) に
+// 置き、export.ts は buildMcpTools を import して書き出すだけにした。
+// H6 (null 枝の正直化) と H7 (anyOf 配列形) の整形 (2026-11-24) は旧 export.ts
+// から移植。広告と実行時の null 受理の一致は schema-ads.test.ts、
+// tools/list と tools.json の一致は mcp.test.ts が固定する。
+//
+// 【実装時の広告補整2点 (設計書 v0.1 §8 の実装時確認事項)】
+// - memory_correct に訂正対象 id を必須で足した (旧広告に id が無く、
+//   tools/call で宛先を指定できなかった)
+// - memory_write に冪等キー欄 idempotency_key を任意で足した (MCP 経由には
+//   HTTP header を渡せないため、引き数→idempotency-key header の橋渡し。
+//   書込統治の家規4「会話+目的単位の冪等キー」をMCP経由でも守れる)
+//
+// 【認証と計上】route 入口は requireRead。書込工具 (memory_write /
+// memory_correct) は工具単位で RANK を検査する (RBAC は read<write<admin の
+// 階層実装なので、write 権のトークン 1 本で全工具が使える)。
+// tools/call の実行は内部転送 (app.request) で既存ルートを回すため、
+// rate limit の窓と reference_logs (reflog) の計上が MCP 経由でもそのまま
+// 載る (6週判定の評価データになる)。
+
+const S = (s: never) => zodToJsonSchema(s);
+
+// WriteMemory / CorrectMemory は superRefine 付きの ZodEffects。内側の
+// ZodObject を出す (業務規則の検査は既存ルートの parse が担い、広告に影響しない)。
+const WriteMemoryObject = (WriteMemory as unknown as { _def: { schema: z.ZodObject<z.ZodRawShape> } })._def.schema;
+const CorrectMemoryObject = (CorrectMemory as unknown as { _def: { schema: z.ZodObject<z.ZodRawShape> } })._def.schema;
+
+// memory_write の MCP 引き数: id を除いた WriteMemory + 冪等キー欄。
+// id は seed 等の固定 ID 用で MCP からは渡さない (旧 export.ts の omit を踏襲)。
+export const McpWriteArgs = WriteMemoryObject.omit({ id: true })
+  .extend({ idempotency_key: z.string().min(8).max(200).optional() });
+
+// memory_correct の MCP 引き数: 訂正対象 id が必須。本体の規則
+// (空訂正の拒否) は CorrectMemory と同じものを搬入する。
+export const McpCorrectArgs = z.object({ id: z.string().uuid(), ...CorrectMemoryObject.shape })
+  .superRefine((v, ctx) => {
+    if (v.title === undefined && v.content === undefined && v.evidence === undefined
+        && v.reason === undefined && v.ttl_days === undefined) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "訂正文が空 (§5.1: speechless correct)" });
+    }
+  });
+
+// H6 (2026-11-24 報告書): 広告が null を許すかは、その場で null を parse した
+// 実測から引く。実行時に拒否する項目は null 枝を落とし、受理する項目は
+// null 枝を1本だけ残す。基底 (probeBase) は工具ごとの「他は全部有効な引数」。
+const probeBase: Record<string, Record<string, unknown>> = {
+  memory_search: { q: "x", scope: { type: "project", id: "x" } },
+  memory_context: { scope: { type: "project", id: "x" } },
+  memory_write: { type: "fact", scope: { type: "project", id: "x" }, title: "t", content: "c" },
+  memory_correct: { id: "00000000-0000-0000-0000-000000000000", title: "t" },
+};
+
+const isNullBranch = (node: unknown): boolean =>
+  typeof node === "object" && node !== null &&
+  (node as Record<string, unknown>).type === "null";
+
+// H7 (改訂4, 2026-11-24): JSON Schema の anyOf は配列でなければならない。
+// 1本に畳まれた anyOf はオブジェクト形で残さず、枝の内容を親へ展開する。
+const mergeIntoParent = (out: Record<string, unknown>, branch: unknown): void => {
+  if (typeof branch !== "object" || branch === null || Array.isArray(branch)) return;
+  for (const [bk, bv] of Object.entries(branch as Record<string, unknown>)) {
+    if (!(bk in out)) out[bk] = bv;
+  }
+};
+
+const dropNullBranches = (node: unknown): unknown => {
+  if (Array.isArray(node)) return node.map(dropNullBranches);
+  if (typeof node !== "object" || node === null) return node;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (k !== "anyOf") {
+      out[k] = dropNullBranches(v);
+      continue;
+    }
+    const kept = (v as unknown[]).filter((m) => !isNullBranch(m)).map(dropNullBranches);
+    if (kept.length === 0) continue;
+    if (kept.length === 1) { mergeIntoParent(out, kept[0]); continue; }
+    out[k] = kept;
+  }
+  return out;
+};
+
+const keepSingleNull = (node: unknown): unknown => {
+  if (Array.isArray(node)) return node.map(keepSingleNull);
+  if (typeof node !== "object" || node === null) return node;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (k !== "anyOf") {
+      out[k] = keepSingleNull(v);
+      continue;
+    }
+    const flat: unknown[] = [];
+    let nullSeen = false;
+    const walk = (m: unknown): void => {
+      if (isNullBranch(m)) {
+        if (!nullSeen) {
+          nullSeen = true;
+          flat.push(m);
+        }
+        return;
+      }
+      if (typeof m === "object" && m !== null && Array.isArray((m as Record<string, unknown>).anyOf)) {
+        (m as unknown as { anyOf: unknown[] }).anyOf.forEach(walk);
+        return;
+      }
+      flat.push(keepSingleNull(m));
+    };
+    (v as unknown[]).forEach(walk);
+    if (flat.length === 1) { mergeIntoParent(out, flat[0]); continue; }
+    out[k] = flat;
+  }
+  return out;
+};
+
+const honestize = (name: string, schema: z.ZodType): Record<string, unknown> => {
+  const out = { ...S(schema as never) } as Record<string, unknown>;
+  delete out.$schema;
+  const props = (out.properties ?? {}) as Record<string, unknown>;
+  for (const key of Object.keys(props)) {
+    const r = schema.safeParse({ ...probeBase[name], [key]: null });
+    props[key] = r.success ? keepSingleNull(props[key]) : dropNullBranches(props[key]);
+  }
+  return out;
+};
+
+export type Tool = { name: string; description: string; inputSchema: Record<string, unknown> };
+
+export const buildMcpTools = (): Tool[] => [
+  {
+    name: "memory_search",
+    description: "記憶を意味検索して「なぜ」に答える。判断前に必ず呼ぶ。",
+    inputSchema: honestize("memory_search", SearchMemory),
+  },
+  {
+    name: "memory_context",
+    description: "前提の要約（制約＋直近の決定）を取得。会話の冒頭で渡す。",
+    inputSchema: honestize("memory_context", ContextQuery),
+  },
+  {
+    name: "memory_write",
+    description: "決定・事実・制約・好み・TODOを書く。decisionはevidence+reason必須。類似0.85超は409で差し戻される。idempotency_keyは再送防止の任意キー（会話+目的単位）。dry_run:trueで衝突だけ予測。",
+    inputSchema: honestize("memory_write", McpWriteArgs),
+  },
+  {
+    name: "memory_correct",
+    description: "記憶を訂正する。訂正対象のidが必須。旧内容はrevision履歴にsnapshotとして残る。",
+    inputSchema: honestize("memory_correct", McpCorrectArgs),
+  },
+];
+
+const MCP_PROTOCOL_VERSION = "2025-06-18";
+const MCP_SERVER_VERSION = "0.1.0"; // package.json version
+const MCP_TOOL_NAMES = new Set(["memory_search", "memory_context", "memory_write", "memory_correct"]);
+
+const rpcResult = (c: Context<Env>, id: unknown, result: unknown) =>
+  c.json({ jsonrpc: "2.0", id, result });
+const rpcError = (c: Context<Env>, status: number, id: unknown, code: number, message: string) =>
+  c.json({ jsonrpc: "2.0", id, error: { code, message } }, status);
+
+// 内部転送: 同じ Authorization で既存ルートを回す。app.request の第4引数
+// (executionCtx) に /mcp の実行文脈を素通りさせると、既存ルートの reflog
+// (waitUntil) が本番でも応答後に失われない。型は hono 内部型 (ExecutionContext)
+// に依存しない構造最小の形で受ける (実行文脈が無い場合 c.executionCtx の
+// getter は throw するので握り潰して undefined に落とす)。
+const mcpRequest = app.request.bind(app) as unknown as
+  (input: string, init: RequestInit, env?: unknown, ectx?: unknown) => Promise<Response>;
+
+const mcpExecutionCtxOf = (c: Context<Env>): unknown => {
+  try { return c.executionCtx; } catch { return undefined; }
+};
+
+type McpForwardResult = { status: number; payload: unknown; text: string };
+
+const mcpForward = async (
+  ectx: unknown,
+  auth: string,
+  method: "GET" | "POST" | "PATCH",
+  path: string,
+  opts: { body?: unknown; query?: Array<[string, string]>; headers?: Record<string, string> } = {},
+): Promise<McpForwardResult> => {
+  const headers: Record<string, string> = { authorization: auth, ...(opts.headers ?? {}) };
+  let body: string | undefined;
+  if (opts.body !== undefined) {
+    headers["content-type"] = "application/json";
+    body = JSON.stringify(opts.body);
+  }
+  const qs = opts.query === undefined ? "" : "?" + new URLSearchParams(opts.query).toString();
+  const init = body === undefined ? { method, headers } : { method, headers, body };
+  const res = await mcpRequest(path + qs, init, undefined, ectx);
+  const text = await res.text();
+  let payload: unknown = null;
+  try { payload = text ? JSON.parse(text) : null; } catch { payload = null; }
+  return { status: res.status, payload, text };
+};
+
+// 工具呼び出しの応答形 (MCP規約): content[].text + isError。HTTP の成否は
+// isError に写す (409差戻し候補も本文ごと AI に返る)。
+const mcpToolOutcome = (r: McpForwardResult): { content: Array<{ type: "text"; text: string }>; isError: boolean } => ({
+  content: [{ type: "text", text: r.payload === null ? r.text : JSON.stringify(r.payload) }],
+  isError: r.status >= 400,
+});
+
+const mcpValidationOutcome = (issues: Array<{ path: string; message: string }>): { content: Array<{ type: "text"; text: string }>; isError: boolean } => ({
+  content: [{ type: "text", text: JSON.stringify({ title: "validation", detail: issues }) }],
+  isError: true,
+});
+
+const callMcpTool = async (
+  ectx: unknown,
+  auth: string,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<{ content: Array<{ type: "text"; text: string }>; isError: boolean }> => {
+  if (name === "memory_search") {
+    const parsed = parseBody(SearchMemory)(args);
+    if (!parsed.success) return mcpValidationOutcome(parsed.error.issues);
+    return mcpToolOutcome(await mcpForward(ectx, auth, "POST", "/memory/search", { body: parsed.data }));
+  }
+  if (name === "memory_context") {
+    const parsed = parseBody(ContextQuery)(args);
+    if (!parsed.success) return mcpValidationOutcome(parsed.error.issues);
+    return mcpToolOutcome(await mcpForward(ectx, auth, "GET", "/memory/context", {
+      query: [
+        ["scope_type", parsed.data.scope.type],
+        ["scope_id", parsed.data.scope.id],
+        ["max_items", String(parsed.data.max_items)],
+      ],
+    }));
+  }
+  if (name === "memory_write") {
+    const parsed = parseBody(McpWriteArgs)(args);
+    if (!parsed.success) return mcpValidationOutcome(parsed.error.issues);
+    const { idempotency_key: idemKey, ...body } = parsed.data;
+    return mcpToolOutcome(await mcpForward(ectx, auth, "POST", "/memory", {
+      body,
+      headers: idemKey === undefined ? {} : { "idempotency-key": idemKey },
+    }));
+  }
+  // memory_correct
+  const parsed = parseBody(McpCorrectArgs)(args);
+  if (!parsed.success) return mcpValidationOutcome(parsed.error.issues);
+  const { id, ...body } = parsed.data;
+  return mcpToolOutcome(await mcpForward(ectx, auth, "PATCH", "/memory/" + encodeURIComponent(id), { body }));
+};
+
+// --- MCP endpoint (ADR-0014): streamable HTTP 2025-06-18・stateless ---
+// セッションは発行しない (Mcp-Session-Id 無し)。GET の SSE 提供も無いので
+// POST 以外は 405。通知 (id 無し) は 202・本文なし。
+// CORS (接続検収対策): Connect ダイアログの検証 fetch はブラウザ側
+// (Origin: chat/vibe.mistral.ai, rinka 実測 2026-11-23)。Authorization は
+// Bearer header の手渡しで cookie を使わないため、「Origin 帯域を限定しない」
+// でも昇格の経路は無い (Origin 検査そのものは設計書 §3 どおり素通し)。
+// API 側の直接利用 (curl/bot) には影響しないよう /mcp だけに付ける。
+const mcpCors = createMiddleware<Env>(async (c, next) => {
+  await next();
+  c.header("access-control-allow-origin", "*");
+});
+app.use("/mcp", mcpCors);
+app.on("OPTIONS", "/mcp", (c) => c.body(null, 204, {
+  "access-control-allow-methods": "POST, OPTIONS",
+  "access-control-allow-headers": "authorization, content-type, idempotency-key",
+  "access-control-max-age": "86400",
+}));
+app.on(["GET", "PUT", "PATCH", "DELETE"], "/mcp", (c) => c.json({ title: "method-not-allowed" }, 405));
+
+app.post("/mcp", requireRead, async (c) => {
+  const token = c.get("token");
+  const auth = c.req.header("authorization") ?? "";
+  const ectx = mcpExecutionCtxOf(c);
+  const raw = await c.req.raw.clone().text();
+  let msg: unknown;
+  try { msg = JSON.parse(raw); } catch { return rpcError(c, 400, null, -32700, "parse error"); }
+  // batching は 2025-06-18 改訂で廃止。1要求1応答のみ。
+  if (msg === null || typeof msg !== "object" || Array.isArray(msg)) {
+    return rpcError(c, 400, null, -32600, "invalid request (単一のJSON-RPCオブジェクトのみ)");
+  }
+  const m = msg as { id?: unknown; method?: unknown; params?: unknown };
+  const id = typeof m.id === "string" || typeof m.id === "number" ? m.id : m.id === null ? null : undefined;
+  if (id === undefined) {
+    // notification (streamable HTTP): 応答本文は返さず 202。
+    if (typeof m.method === "string" && m.method.startsWith("notifications/")) return c.body(null, 202);
+    return rpcError(c, 400, null, -32600, "invalid request (id の無い要求は通知として扱えない)");
+  }
+  if (typeof m.method !== "string") return rpcError(c, 400, id, -32600, "invalid request (method が無い)");
+  switch (m.method) {
+    case "initialize":
+      return rpcResult(c, id, {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: "memory_api", version: MCP_SERVER_VERSION },
+      });
+    case "ping":
+      return rpcResult(c, id, {});
+    case "tools/list":
+      return rpcResult(c, id, { tools: buildMcpTools() });
+    case "tools/call": {
+      const p = (m.params ?? {}) as { name?: unknown; arguments?: unknown };
+      const name = typeof p.name === "string" ? p.name : "";
+      if (!MCP_TOOL_NAMES.has(name)) {
+        return rpcError(c, 200, id, -32602, "unknown tool: " + (name === "" ? "(無名)" : name));
+      }
+      const rawArgs = p.arguments;
+      if (rawArgs !== undefined && (rawArgs === null || typeof rawArgs !== "object" || Array.isArray(rawArgs))) {
+        return rpcError(c, 200, id, -32602, "invalid arguments (object が必要)");
+      }
+      const args = (rawArgs ?? {}) as Record<string, unknown>;
+      // 工具単位の権限: 書込工具は write 権 (route 入口は read)
+      if ((name === "memory_write" || name === "memory_correct") && RANK[token.role] < RANK.write) {
+        return rpcResult(c, id, {
+          content: [{ type: "text", text: "書込工具には write 権限のトークンが必要です (現在の role: " + token.role + ")" }],
+          isError: true,
+        });
+      }
+      try {
+        return rpcResult(c, id, await callMcpTool(ectx, auth, name, args));
+      } catch (e) {
+        // N-4: 例外の中身は応答に乗せずログへ。
+        console.error("mcp tools/call unhandled:", e);
+        return rpcResult(c, id, {
+          content: [{ type: "text", text: "internal error (see logs)" }],
+          isError: true,
+        });
+      }
+    }
+    default:
+      // 能力は tools のみ (resources/prompts は広告しない)。
+      return rpcError(c, 200, id, -32601, "method not found: " + m.method);
+  }
 });
 
 // ===== dual-contract handler (src/entry.ts + 正規化) =====
