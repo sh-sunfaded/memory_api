@@ -236,7 +236,10 @@ export const typeRuleIssues = (v: {
   return issues;
 }
 
-export const WriteMemory = z.object({
+// ADR-0014: MCP広告 (McpWriteArgs) は id を抜いた「この ZodObject の実型」を
+// 必要とする。ZodEffects._def 経由の引き抜きは TS 上 ZodRawShape に落ちて実型が
+// 消えるので、本体を先に名前付きで作り、検査付きの WriteMemory はその上に載せる。
+const WriteMemoryObject = z.object({
   id: z.string().uuid().optional(), // seed等の固定ID用。通常は省略
   type: MemoryType,
   scope: Scope,
@@ -249,7 +252,8 @@ export const WriteMemory = z.object({
   confirm: z.boolean().default(false),
   dry_run: z.boolean().default(false), // 予行演習 (#5, M05): 保存せずに衝突だけ見る
   tags: z.array(z.string().max(50)).max(10).default([]),
-}).superRefine((v, ctx) => {
+});
+export const WriteMemory = WriteMemoryObject.superRefine((v, ctx) => {
   for (const msg of typeRuleIssues(v)) {
     const path = msg.includes("evidence") ? "evidence" : msg.includes("reason") ? "reason" : "ttl_days";
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message: msg });
@@ -294,14 +298,17 @@ export const ContextQuery = z.object({
 });
 export type ContextInput = z.infer<typeof ContextQuery>;
 
-export const CorrectMemory = z.object({
+// ADR-0014: MCP広告 (McpCorrectArgs) 用に ZodObject を名前付きで分ける
+// (WriteMemoryObject と同じ理由。検査付きの CorrectMemory はその上に載せる)。
+const CorrectMemoryObject = z.object({
   title: z.string().min(1).max(200).optional(),
   content: z.string().min(1).max(10000).optional(),
   reason: z.string().max(5000).nullable().optional(),
   evidence: Evidence.optional(),
   ttl_days: TtlDays.nullable().optional(),
   note: z.string().max(1000).optional(), // 訂正当の理由（snapshot に残る）
-}).superRefine((v, ctx) => {
+});
+export const CorrectMemory = CorrectMemoryObject.superRefine((v, ctx) => {
   if (v.title === undefined && v.content === undefined && v.evidence === undefined
       && v.reason === undefined && v.ttl_days === undefined) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "訂正文が空 (§5.1: speechless correct)" });
@@ -1849,10 +1856,10 @@ app.post("/hooks/slack", async (c) => {
 
 const S = (s: never) => zodToJsonSchema(s);
 
-// WriteMemory / CorrectMemory は superRefine 付きの ZodEffects。内側の
-// ZodObject を出す (業務規則の検査は既存ルートの parse が担い、広告に影響しない)。
-const WriteMemoryObject = (WriteMemory as unknown as { _def: { schema: z.ZodObject<z.ZodRawShape> } })._def.schema;
-const CorrectMemoryObject = (CorrectMemory as unknown as { _def: { schema: z.ZodObject<z.ZodRawShape> } })._def.schema;
+// WriteMemoryObject / CorrectMemoryObject は宣言側 (WriteMemory / CorrectMemory
+// の直前) で名前付きに分けてある。かつての _def 経由の引き抜きは ZodRawShape
+// 落ちで実型が消え、superRefine 内の欄参照と tools/call の型が立たなかった。
+// 広告と実行時 parse はこの同じ実型を見る (業務規則の検査は superRefine 群が担う)。
 
 // memory_write の MCP 引き数: id を除いた WriteMemory + 冪等キー欄。
 // id は seed 等の固定 ID 用で MCP からは渡さない (旧 export.ts の omit を踏襲)。
@@ -1983,7 +1990,8 @@ const MCP_TOOL_NAMES = new Set(["memory_search", "memory_context", "memory_write
 
 const rpcResult = (c: Context<Env>, id: unknown, result: unknown) =>
   c.json({ jsonrpc: "2.0", id, result });
-const rpcError = (c: Context<Env>, status: number, id: unknown, code: number, message: string) =>
+// 状態は 200 (JSON-RPC は HTTP 上の成功でエラーを運ぶ) か 400 (形式不良) だけ。
+const rpcError = (c: Context<Env>, status: 200 | 400, id: unknown, code: number, message: string) =>
   c.json({ jsonrpc: "2.0", id, error: { code, message } }, status);
 
 // 内部転送: 同じ Authorization で既存ルートを回す。app.request の第4引数
