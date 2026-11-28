@@ -125,7 +125,7 @@ export const ratelimits = pgTable("ratelimits", {
 // 会計層の種: 全窓口の参照ログ
 export const referenceLogs = pgTable("reference_logs", {
   id: uuid("id").defaultRandom().primaryKey(),
-  kind: text("kind").notNull(), // write | search | context
+  kind: text("kind").notNull(), // write | search | context | list | history
   subject: text("subject").notNull(),
   scopeType: text("scope_type").notNull(),
   scopeId: text("scope_id").notNull(),
@@ -1868,7 +1868,7 @@ app.post("/hooks/slack", async (c) => {
 // 置き、export.ts は buildMcpTools を import して書き出すだけにした。
 // H6 (null 枝の正直化) と H7 (anyOf 配列形) の整形 (2026-11-24) は旧 export.ts
 // から移植。広告と実行時の null 受理の一致は schema-ads.test.ts、
-// tools/list と tools.json の一致は mcp.test.ts が固定する。
+// tools/list と tools.json の一致は mcp.db.test.ts が固定する。
 //
 // 【実装時の広告補整2点 (設計書 v0.1 §8 の実装時確認事項)】
 // - memory_correct に訂正対象 id を必須で足した (旧広告に id が無く、
