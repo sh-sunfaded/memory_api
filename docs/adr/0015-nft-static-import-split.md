@@ -1,6 +1,6 @@
 # ADR-0015: server本体の分割はNFT実測ゲート付きで判断 (案C実験)
 
-- Status: proposed（2026-11-28、実測待ち）
+- Status: accepted（2026-11-28、実測確定）
 - Deciders: 仕様会議採決 (2026-11-28): 案C実験をこの場で実施。Vibe
 - 関連: ADR-0007 (単一ファイル server と定数 rewrite), ADR-0012 (deploy は GitHub 連携のみ), ADR-0013 (素朴な構成)
 
@@ -38,3 +38,16 @@
   単一ファイル維持)
 - 実測後にこの ADR の Status を確定させ、本文に結果の 1 行を追記する。
   実験 branch と PR #3 は判読後に閉じる (main への merge はしない)
+
+## 追記（2026-11-28、実測確定）
+
+- 実測は preview 保護を迂回する形で行った: 本人が exp/c-split-canary を main に
+  merge し、本番 deployment に canary を出して直接計測した (匿名 curl でも開ける)。
+- **結果: `/canary-a` は 200 (`{"ok":true,"v":"canary-a-ok"}`)、`/canary-b` も
+  200 (`{"ok":true,"v":"canary-b-ok"}`)。NFT は静的相対 import も動的リテラル
+  import も追跡する。案C GO**。server 本体の分割 (静的相対 import 方式) は
+  技術的に可能と確定した。分割本体は別タスクとして切り出す (量と境界の採決は
+  実装時に付ける)。
+- 実験コード (api/canary-a.ts・api/canary-b.ts と catch-all の2 route) は判読後に
+  main から取り除いた (api/[...path].ts は P1〜P7 の版へ戻し、canary 2ファイルを
+  削除)。
