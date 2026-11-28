@@ -102,6 +102,48 @@ describe("MCP endpoint (ADR-0014): プロトコル基礎", () => {
     expect(p.status).toBe(200);
     expect(p.headers.get("access-control-allow-origin")).toBe("*");
   });
+  it("P3: MCP_ALLOWED_ORIGINS がある時は許可リスト内の Origin だけ echo する", async () => {
+    // forks pool なので env 差し替えはファイル内に閉じる (必ず finally で戻す)。
+    const saved = process.env.MCP_ALLOWED_ORIGINS;
+    process.env.MCP_ALLOWED_ORIGINS = "https://chat.mistral.ai, https://vibe.mistral.ai";
+    try {
+      const t = await tokens();
+      const inList = await app.request("/mcp", {
+        method: "POST",
+        headers: { authorization: "Bearer " + t.reader, "content-type": "application/json", origin: "https://vibe.mistral.ai" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+      expect(inList.status).toBe(200);
+      expect(inList.headers.get("access-control-allow-origin")).toBe("https://vibe.mistral.ai");
+      const notInList = await app.request("/mcp", {
+        method: "POST",
+        headers: { authorization: "Bearer " + t.reader, "content-type": "application/json", origin: "https://evil.example" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+      });
+      expect(notInList.status).toBe(200);
+      // 許可リスト外には allow-origin を出さない (ブラウザ側が遮断する)
+      expect(notInList.headers.get("access-control-allow-origin")).toBe(null);
+    } finally {
+      if (saved === undefined) delete process.env.MCP_ALLOWED_ORIGINS;
+      else process.env.MCP_ALLOWED_ORIGINS = saved;
+    }
+  });
+  it("P3: MCP_ALLOWED_ORIGINS 未設定なら従来どおり * に戻る", async () => {
+    const saved = process.env.MCP_ALLOWED_ORIGINS;
+    delete process.env.MCP_ALLOWED_ORIGINS;
+    try {
+      const t = await tokens();
+      const p = await app.request("/mcp", {
+        method: "POST",
+        headers: { authorization: "Bearer " + t.reader, "content-type": "application/json", origin: "https://any.example" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+      });
+      expect(p.status).toBe(200);
+      expect(p.headers.get("access-control-allow-origin")).toBe("*");
+    } finally {
+      if (saved !== undefined) process.env.MCP_ALLOWED_ORIGINS = saved;
+    }
+  });
 });
 
 describe("MCP endpoint (ADR-0014): 工具広告", () => {

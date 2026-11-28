@@ -1393,6 +1393,36 @@ export const auditExport = async (): Promise<number> => {
   return rows.length;
 }
 
+// P7 (2026-11-28): 6週判定 (ADR-0001) の実測3指標 (直近7日窓) を日次の
+// audit-export 応答に乗せる。README の手動 SQL を自動化しただけで、
+// schema も集計表も足さない (数値は Vercel の cron 実行ログに残る)。
+// zero_rate_7d は検索が1件も無い期間は null (0 と区別する)。
+export const gateMetrics = async (): Promise<{
+  writes_7d: number; reads_7d: number; zero_rate_7d: number | null;
+}> => {
+  const since = new Date(Date.now() - 7 * 86400000);
+  const rows = await db.select({ kind: referenceLogs.kind, resultCount: referenceLogs.resultCount })
+    .from(referenceLogs)
+    .where(gte(referenceLogs.createdAt, since));
+  const searches = rows.filter((r) => r.kind === "search");
+  const zero = searches.filter((r) => (r.resultCount ?? 0) === 0).length;
+  return {
+    writes_7d: rows.filter((r) => r.kind === "write").length,
+    reads_7d: rows.filter((r) => r.kind === "search" || r.kind === "context").length,
+    zero_rate_7d: searches.length === 0 ? null : zero / searches.length,
+  };
+}
+
+// audit-export 応答の組立。指標の失敗だけで日次の revision dump は落とさない。
+const auditExportResponse = async (): Promise<{ exported: number; metrics: unknown }> => {
+  const exported = await auditExport();
+  const metrics = await gateMetrics().catch((e) => {
+    console.error("gateMetrics failed:", e);
+    return null;
+  });
+  return { exported, metrics };
+}
+
 // ===== routes (src/api/app.ts) =====
 
 export const app = new Hono<Env>();
@@ -1787,8 +1817,8 @@ const cronGuard = createMiddleware<Env>(async (c, next) => {
 });
 app.get("/cron/ttl-sweep", cronGuard, async (c) => c.json({ expired: await ttlSweep() }));
 app.post("/cron/ttl-sweep", cronGuard, async (c) => c.json({ expired: await ttlSweep() }));
-app.get("/cron/audit-export", cronGuard, async (c) => c.json({ exported: await auditExport() }));
-app.post("/cron/audit-export", cronGuard, async (c) => c.json({ exported: await auditExport() }));
+app.get("/cron/audit-export", cronGuard, async (c) => c.json(await auditExportResponse()));
+app.post("/cron/audit-export", cronGuard, async (c) => c.json(await auditExportResponse()));
 
 // --- 書き口: GitHub issue → 記憶（同期bot, §4） ---
 app.post("/hooks/github", async (c) => {
@@ -2088,9 +2118,19 @@ const callMcpTool = async (
 // Bearer header の手渡しで cookie を使わないため、「Origin 帯域を限定しない」
 // でも昇格の経路は無い (Origin 検査そのものは設計書 §3 どおり素通し)。
 // API 側の直接利用 (curl/bot) には影響しないよう /mcp だけに付ける。
+// P3 (2026-11-28): MCP_ALLOWED_ORIGINS (カンマ区切り) を設定した場合は
+// 許可リストに載る Origin だけを echo する (載らないなら header を出さ
+// ない = ブラウザが遮断する)。未設定なら従来どおり * 。サーバ間 (Origin
+// 無し) の工具呼び出しには影響しない。許可リストの値は Connect ダイア
+// ログの実測 Origin (chat/vibe.mistral.ai) を Vercel env に設定する。
 const mcpCors = createMiddleware<Env>(async (c, next) => {
   await next();
-  c.header("access-control-allow-origin", "*");
+  const allow = process.env.MCP_ALLOWED_ORIGINS?.trim() ?? "";
+  if (!allow) { c.header("access-control-allow-origin", "*"); return; }
+  const origin = c.req.header("origin");
+  if (origin && allow.split(",").map((x) => x.trim()).includes(origin)) {
+    c.header("access-control-allow-origin", origin);
+  }
 });
 app.use("/mcp", mcpCors);
 app.on("OPTIONS", "/mcp", (c) => c.body(null, 204, {

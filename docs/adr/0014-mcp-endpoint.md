@@ -66,3 +66,20 @@ read が通るか」は RBAC の階層実装 (RANK: read=1 < write=2 < admin=3) 
 - 接続検収の観察点 10 項は設計書 v0.1 §7 (initialize・tools/list 4本・
   日本語意味検索・est_tokens・冪等・409・401/429・reflog 計上・cutover 後
   再検収)。
+
+## 訂正注記（2026-11-28、改善提案書 P1/P3）
+
+- **endpoint 表記**。Decision 2 は「endpoint は `POST /api/mcp`」とし、README は
+  `POST /mcp` と書いており、読み手によって接続先が割れる状態だった。実機確認
+  （2026-11-28）では `POST /mcp`・`POST /api/mcp` の**両方**が 401（無認証）で
+  到達した。`/api` prefix は dual-contract handler の正規化（stripApiPrefix）で
+  剥がれるためで、ADR-0007 の定数 rewrite の帰結としてどちらの表記も同一の
+  routing に落ちる。登録と文書の基準は **`POST /mcp`** とする（Decision 2 の
+  記載はこの注記で補う。実機確認の 1 行がこの注記に当たる）。
+- **CORS 許可 Origin**。Decision 7 の「昇格経路が無い」という推論は不変のまま、
+  トークン漏洩時の影響範囲を狭める予防線として `MCP_ALLOWED_ORIGINS`（カンマ
+  区切り）を設定した場合だけ許可リスト内の Origin を echo するようにした
+  （未設定なら従来どおり `*`。載らない Origin には allow-origin header を
+  出さない＝ブラウザが遮断する。サーバ間の工具呼び出しは Origin 無しで影響を
+  受けない）。許可リストの値は Connect ダイアログの実測 Origin
+  （chat/vibe.mistral.ai）を Vercel env に設定する。

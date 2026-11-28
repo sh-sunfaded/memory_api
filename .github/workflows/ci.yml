@@ -66,6 +66,16 @@ jobs:
           set -o pipefail
           npx eslint . 2>&1 | tee lint-output.txt
 
+      # P5 (2026-11-28): unit 層 (*.db.test.ts 以外) は DB が無くても通るこ
+      # とを CI でも保証する (DB 触る検査が混入するとこの step が赤になる)。
+      - id: unit
+        continue-on-error: true
+        env:
+          DATABASE_URL: ""
+        run: |
+          set -o pipefail
+          npx vitest run --config vitest.unit.config.ts 2>&1 | tee unit-output.txt
+
       - id: db
         continue-on-error: true
         run: |
@@ -93,6 +103,7 @@ jobs:
             echo "- install: ${{ steps.install.outcome }}"
             echo "- typecheck: ${{ steps.typecheck.outcome }}"
             echo "- lint: ${{ steps.lint.outcome }}"
+            echo "- unit: ${{ steps.unit.outcome }}"
             echo "- db: ${{ steps.db.outcome }}"
             echo "- tests exit: ${{ steps.tests.outputs.exit }}"
             echo
@@ -107,6 +118,10 @@ jobs:
             echo "## lint tail"
             echo '```'
             tail -c 4000 lint-output.txt 2>/dev/null || echo "(no output)"
+            echo '```'
+            echo "## unit tail"
+            echo '```'
+            tail -c 4000 unit-output.txt 2>/dev/null || echo "(no output)"
             echo '```'
             echo "## db tail"
             echo '```'
@@ -142,6 +157,7 @@ jobs:
           [ "${{ steps.typecheck.outcome }}" = "success" ] || fail=1
           [ "${{ steps.lint.outcome }}" = "success" ] || fail=1
           [ "${{ steps.db.outcome }}" = "success" ] || fail=1
+          [ "${{ steps.unit.outcome }}" = "success" ] || fail=1
           [ "${{ steps.tests.outputs.exit }}" = "0" ] || fail=1
           if [ "$fail" = "1" ]; then
             echo "CI FAILED (see ci-reports branch)"

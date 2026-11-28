@@ -150,3 +150,25 @@ describe("N-6: 埋め込みはタイムアウト窓で必ず返る", () => {
     }
   });
 });
+
+describe("P7: audit-export 応答は6週判定の3指標を載せる", () => {
+  it("metrics は writes_7d / reads_7d / zero_rate_7d を直近7日窓で返す", async () => {
+    // 7日窓に確実に1件載る write を直置きする (reference_logs の清掃は60日窓)
+    await db.insert(referenceLogs).values({
+      kind: "write",
+      subject: "test-" + RUN,
+      scopeType: "project",
+      scopeId: "test-" + RUN,
+    });
+    const res = await req("GET", "/cron/audit-export", {
+      headers: { authorization: "Bearer cron-test-secret" },
+    });
+    expect(res.status).toBe(200);
+    expect(typeof res.json.exported).toBe("number");
+    const m = res.json.metrics;
+    expect(m).not.toBeNull();
+    expect(m.writes_7d).toBeGreaterThanOrEqual(1);
+    expect(m.reads_7d).toBeGreaterThanOrEqual(0);
+    expect(m.zero_rate_7d === null || typeof m.zero_rate_7d === "number").toBe(true);
+  });
+});
