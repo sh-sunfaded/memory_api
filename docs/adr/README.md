@@ -20,7 +20,7 @@ Status は「書かれた時点」のままで残る。現在有効かどうか�
 | [0012](0012-deploy-github-integration-only.md) | deploy は GitHub 連携のみ (2026-11-24 deploy 事故の記録と再発防止) | accepted (2026-11-24) | 有効 |
 | [0013](0013-revert-effect-to-zod.md) | Effect 4 構成を撤回し、zod + 素の実装へ戻す | accepted (2026-11-24) | 有効 |
 | [0014](0014-mcp-endpoint.md) | MCP endpoint (案B 手書き最小) と工具広告の単一正本 | accepted (2026-11-26) | 有効 |
-| [0015](0015-nft-static-import-split.md) | server本体の分割はNFT実測ゲート付きで判断 (案C実験) | proposed (2026-11-28、実測待ち) | 未決 (実測待ち) |
+| [0015](0015-nft-static-import-split.md) | server本体の分割はNFT実測ゲート付きで判断 (案C実験) | accepted (2026-11-28、実測確定) | 有効 |
 
 Status 欄は各 ADR の記載をそのまま写す。ADR-0008・0010 の Status 行は
 accepted のままだが、ADR-0013 で Effect 構成ごと撤回されている (履歴を
