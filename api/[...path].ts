@@ -45,6 +45,10 @@ import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { waitUntil as vercelWaitUntil } from "@vercel/functions";
 
+// --- 案C実験 (ADR-0015, 2026-11-28): api/ 配下の相対 import を Vercel NFT が
+// 追跡するかの canary。branch preview で実測する。main には混ぜない。 ---
+import { canaryValue as canaryA } from "./canary-a.js";
+
 // ===== schema (src/db/schema.ts) =====
 
 // pgvector(1536)。値はJSの数値配列、ドライバにはJSON文字列 "[1,2,...]" を渡す
@@ -1819,6 +1823,19 @@ app.get("/cron/ttl-sweep", cronGuard, async (c) => c.json({ expired: await ttlSw
 app.post("/cron/ttl-sweep", cronGuard, async (c) => c.json({ expired: await ttlSweep() }));
 app.get("/cron/audit-export", cronGuard, async (c) => c.json(await auditExportResponse()));
 app.post("/cron/audit-export", cronGuard, async (c) => c.json(await auditExportResponse()));
+
+// --- 案C実験 (ADR-0015): 静的 import (canary-a) と動的リテラル import (canary-b)。
+// 静的側が NFT に追跡されないと module 初期化が落ちて全ルートが500になる
+// (それ自体が実験の合図)。動的側は応答本文に成否が載る。 ---
+app.get("/canary-a", (c) => c.json({ ok: true, v: canaryA() }));
+app.get("/canary-b", async (c) => {
+  try {
+    const m = await import("./canary-b.js");
+    return c.json({ ok: true, v: m.canaryValue() });
+  } catch (e) {
+    return c.json({ ok: false, err: String(e).slice(0, 300) });
+  }
+});
 
 // --- 書き口: GitHub issue → 記憶（同期bot, §4） ---
 app.post("/hooks/github", async (c) => {
