@@ -86,10 +86,12 @@ EMBEDDING_API_KEY=<Geminiキー> EMBEDDING_MODEL=gemini-embedding-001 npm run db
 ### MCP（AI工具口, ADR-0014）
 
 1. endpoint: `POST https://memoryapi-o9h1.vercel.app/mcp`。streamable HTTP 改訂 2025-06-18・stateless（セッション発行なし・GET は 405・通知は 202）
+   （`/api/mcp` からでも正規化で同一 routing に届く。表記は `/mcp` に統一する。2026-11-28 実機確認、ADR-0014 訂正注記）
 2. 認証: `Authorization: Bearer <token>`（RBAC は階層実装なので、write 権 1 本で読み書き両方の工具が使える）
 3. 工具4本: `memory_search` / `memory_context` / `memory_write`（dry_run・idempotency_key 対応）/ `memory_correct`（訂正対象 `id` が必須）。広告 (tools/list) と `mcp/tools.json` は server 本体の `buildMcpTools` が単一正本
 4. tools/call の実行は内部転送で既存ルートを回すため、rate limit の窓と reference_logs の計上が MCP 経由でもそのまま載る。書込で 409 になった場合は `isError: true` で candidates/next_actions ごと工具結果に返る
 5. Custom MCP Connector への登録: API Token 認証で上記 URL と write 権トークンを設定（さくら cutover 時は URL 差し替えのみ）
+6. CORS: `MCP_ALLOWED_ORIGINS`（カンマ区切り）を Vercel env に設定すると、許可リスト内の Origin だけを echo する（未設定なら従来どおり `*`。サーバ間の工具呼び出しは Origin 無しで影響を受けない）
 
 ## 動作確認
 
@@ -119,6 +121,13 @@ curl -X POST https://memoryapi-o9h1.vercel.app/mcp \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_search","arguments":{"scope":{"type":"project","id":"memory_api"},"q":"なぜNeonなのか"}}}'
 ```
 
+## test の実行（DB 要否の分離、2026-11-28）
+
+- `npm test`: DB が無い環境でも通る **unit 層**のみを回す（`vitest.unit.config.ts`）。対象は DB に触らない純粋ロジックの検査（現状は `input-dates.test.ts` と `schema-ads.test.ts`）
+- `npm run test:all`: 全テスト（DB 必須。CI と同じ）。`npm run test:db` は DB 準備（prepare-db → db:push → apply-indexes）の後に全テストを走らせる
+- **DB が要るテストはファイル名を `*.db.test.ts` にする**規約。unit 層に DB 触る検査を混ぜると CI の unit step（DATABASE_URL 無しで実行）が赤くなって検出される
+- CI は install / typecheck / lint / unit / db / tests の全 step を回す（report は ci-reports ブランチ）
+
 ## golden評価（Neonブランチで）
 
 ```bash
@@ -129,6 +138,8 @@ DATABASE_URL="<eval branch POOLED URL>" EMBEDDING_BASE_URL=https://memoryapi-o9h
 ```
 
 30件未満は参考値表示。30件以上でゲート判定（top-1 0.7 / top-3 0.9、ADR-0001）。
+
+上の3指標は日次 cron `audit-export` の応答にも `metrics`（直近7日窓の `writes_7d` / `reads_7d` / `zero_rate_7d`）として載る（2026-11-28、改善提案書 P7）。数値は Vercel の cron 実行ログに日次で残り、判定会では直近の応答を参照する。schema・集計表の追加は無し。
 
 ## 6週判定の実測（reference_logs）
 
@@ -145,7 +156,7 @@ SELECT count(*) FILTER (WHERE result_count=0)::float / count(*) FROM reference_l
 
 - 個人情報・顧客機密を書かない（ADR-0006）
 - type=constraint はTTL禁止、type=todo はTTL必須（仕様書 §5.1）
-- 削除は admin（人間）のみ。削除しても snapshot は残る
+- 削除は admin（人間）のみ。`DELETE /memory/:id` は status を deleted に遷移させるだけで、本文は revision の snapshot として残る（応答は 204 で本文を返さないので、この意味は文書で明示する）。
 - read 権限は削除済み（expired/deleted）の記憶も一覧・履歴経由で読める（snapshot 保全が §5.1 の設計である以上 本文の完全秘匿は無い）。read トークンを渡す相手はこの前提で選ぶ（改訂4 M4 の方針）
 
 ## エラー型一覧
