@@ -19,6 +19,7 @@
     "simdistr": "tsx src/eval/simdistr.ts",
     "probe": "tsx src/eval/probe.ts",
     "mcp": "tsx src/mcp/export.ts",
+    "ingest": "tsx src/ingest/cli.ts",
     "lint": "eslint .",
     "test": "vitest run --config vitest.unit.config.ts",
     "test:watch": "vitest --config vitest.unit.config.ts",
