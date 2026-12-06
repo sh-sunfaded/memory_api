@@ -1043,9 +1043,32 @@ export const dryRunWrite = async (input: WriteMemoryInput): Promise<DryRunResult
   return base;
 }
 
+// ===== クエリ正規化 (0002 §2・§16・§18。クエリ側のみ・書込側は対象外) =====
+// 保存済みの本文は無変更のまま、検索時の問い文字列だけを整える。表・索引・
+// 埋め込みモデルには触れない。QUERY_NORMALIZE=on のときだけ有効 (既定オフ。
+// M14の基線取得後に前後比較してから既定を決める)。
+// 適用順: NFKC → 空白統一 → 不可視文字除去 → 長音統一 → 反復圧縮 → 空白整理。
+// 冪等。結果が空になるときは元の文字列を返す。かな折り畳み・小文字化・
+// 形態素分割は実施しない (採決・実測待ち)。
+const RE_INVISIBLE = /[\p{Cc}\p{Cf}\u2028\u2029]/gu;
+// NFKC後に残るダッシュ類 (と半角ハイフン) は、カタカナの直後に限り長音へ寄せる。
+const RE_DASH_AFTER_KATAKANA = /(?<=[\u30A1-\u30FA\u30FC])[-\u2010-\u2015\u2212]/gu;
+
+export const normalizeQuery = (q: string): string => {
+  let t = q.normalize("NFKC").replace(/\s+/g, " ").replace(RE_INVISIBLE, "");
+  t = t.replace(RE_DASH_AFTER_KATAKANA, "\u30FC");
+  t = t.replace(/\u30FC{2,}/g, "\u30FC\u30FC");
+  t = t.replace(/([!?~\u3002\u3001])\1{2,}/g, "$1$1");
+  t = t.replace(/ {2,}/g, " ").trim();
+  return t === "" ? q : t;
+}
+
+const queryForEmbedding = (q: string): string =>
+  process.env.QUERY_NORMALIZE === "on" ? normalizeQuery(q) : q;
+
 // --- 検索: semantic 近傍（§5.2） ---
 export const searchMemories = async (p: SearchInput) => {
-  const { embedding: vec, model } = await embedWithRetry(p.q);
+  const { embedding: vec, model } = await embedWithRetry(queryForEmbedding(p.q));
   const vecJson = JSON.stringify(vec);
   const conds = [
     eq(memories.status, "active"),
