@@ -10,6 +10,7 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { basename } from "node:path";
+import { createHash } from "node:crypto";
 import { chunkMarkdown } from "./chunker";
 import { buildWriteRequest } from "./build";
 import type { IngestUnit } from "./chunker";
@@ -112,6 +113,18 @@ export const selectUnits = (units: IngestUnit[], from: number | null, to: number
   return units.filter((_, i) => (from === null || i + 1 >= from) && (to === null || i + 1 <= to));
 };
 
+/**
+ * 非`ASCII`の部分はsha256短縮hashに替えて、HTTPヘッダーに載せられるキーを作る
+ * (idempotency-keyヘッダーは`ByteString`で、日本語を含むと投入が落ちるため。
+ * ASCIIの部分はそのまま残して可読性を保つ)
+ */
+const asciiOrHash = (s: string): string =>
+  /^[\x20-\x7e]*$/.test(s) ? s : `h${createHash("sha256").update(s).digest("hex").slice(0, 12)}`;
+
+/** 単位ごとの冪等キー (同じ単位の再送を無害にする) */
+export const buildIdem = (meta: IngestMeta, u: IngestUnit): string =>
+  `ingest:${asciiOrHash(meta.topic)}/${asciiOrHash(meta.file)}@${asciiOrHash(meta.version)}#${asciiOrHash(u.sectionId)}/${u.granularity}/${u.ordinal}`;
+
 /** 1件を POST /memory へ送る (dry_run も同じ口で予行演習する) */
 const postMemory = async (
   baseUrl: string,
@@ -155,7 +168,7 @@ export const main = async (): Promise<void> => {
     throw new Error(`単位が選択されませんでした (範囲: ${args.fromUnit}〜${args.toUnit}、全体は ${allUnits.length} 単位)`);
   }
   const requests = units.map((u) => buildWriteRequest(u, meta));
-  const idems = units.map((u) => `ingest:${meta.topic}/${meta.file}@${meta.version}#${u.sectionId}/${u.granularity}/${u.ordinal}`);
+  const idems = units.map((u) => buildIdem(meta, u));
 
   if (args.mode === "print") {
     console.log(JSON.stringify(requests, null, 2));

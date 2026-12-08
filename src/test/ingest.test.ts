@@ -8,7 +8,8 @@ import { describe, expect, it } from "vitest";
 import { chunkMarkdown } from "../ingest/chunker";
 import type { IngestUnit } from "../ingest/chunker";
 import { buildWriteRequest } from "../ingest/build";
-import { parseCliArgs, selectUnits } from "../ingest/cli";
+import { parseCliArgs, selectUnits, buildIdem } from "../ingest/cli";
+import type { IngestMeta } from "../ingest/build";
 
 describe("selectUnits (rate limit 60/h の窓あたり分割)", () => {
   const unit = (ordinal: number): IngestUnit => ({
@@ -182,5 +183,37 @@ describe("parseCliArgs (投入の自動化の口)", () => {
     expect(() => parseCliArgs(["a.md", "--topic", "t", "--version", "v", "--from-unit", "0"])).toThrow("from-unit");
     expect(() => parseCliArgs(["a.md", "--topic", "t", "--version", "v", "--from-unit", "2", "--to-unit", "1"])).toThrow("to-unit");
     expect(() => parseCliArgs(["a.md", "--topic", "t", "--version", "v", "--to-unit", "1.5"])).toThrow("to-unit");
+  });
+});
+
+describe("buildIdem (ヘッダーに載せる冪等キーの `ASCII` 保証)", () => {
+  const meta: IngestMeta = {
+    topic: "memory-api",
+    file: "0001-personal-memory-search-engine.md",
+    version: "8ee95c7",
+    type: "fact",
+    scopeType: "project",
+    scopeId: "memory_api",
+  };
+  const jpUnit: IngestUnit = {
+    granularity: "section",
+    sectionId: "冒頭部",
+    sectionTitle: "冒頭部",
+    ordinal: 1,
+    text: "x",
+  };
+
+  it("日本語 `sectionId` でもキーは `ASCII` のみになる", () => {
+    const key = buildIdem(meta, jpUnit);
+    expect(/^[\x20-\x7e]+$/.test(key)).toBe(true);
+  });
+
+  it("`ASCII` の `sectionId` はそのまま載る (可読性)", () => {
+    const key = buildIdem(meta, { ...jpUnit, sectionId: "sec-1" });
+    expect(key).toBe("ingest:memory-api/0001-personal-memory-search-engine.md@8ee95c7#sec-1/section/1");
+  });
+
+  it("同じ単位からは常に同じキーが出る (再送の冪等)", () => {
+    expect(buildIdem(meta, jpUnit)).toBe(buildIdem(meta, jpUnit));
   });
 });
