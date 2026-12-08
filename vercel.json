@@ -20,6 +20,10 @@
     {
       "path": "/cron/audit-export",
       "schedule": "0 21 * * *"
+    },
+    {
+      "path": "/cron/consolidate",
+      "schedule": "*/10 * * * *"
     }
   ]
 }

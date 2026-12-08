@@ -34,7 +34,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { and, desc, eq, gte, inArray, isNotNull, lt, lte, sql } from "drizzle-orm";
 import {
-  customType, doublePrecision, index, integer, jsonb, pgEnum, pgTable, primaryKey, text, timestamp, uuid,
+  boolean, customType, doublePrecision, index, integer, jsonb, pgEnum, pgTable, primaryKey, text, timestamp, uuid,
 } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { createMiddleware } from "hono/factory";
@@ -149,10 +149,60 @@ export const memoryRefStats = pgTable("memory_ref_stats", {
   lastQueryHash: text("last_query_hash").notNull(),
 });
 
+// ===== 整理層と移行の補助表 (0004 §6・§7, フェーズ4 2026-12-09 askで本人確定) =====
+// 既存表は無変更。整理ジョブは演算を「提案」として memory_ops に記録するだけで、
+// memories を変えない。適用は admin が明示的に呼ぶ (品質測定窓が pass の提案だけ)。
+// op_key = kind:memory_id:partner_id で同じ提案の重複を防ぐ (退けた提案も再提案しない)。
+export const memoryOps = pgTable("memory_ops", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  opKey: text("op_key").notNull().unique(),
+  kind: text("kind").notNull(), // consolidate | demote | promote
+  memoryId: uuid("memory_id").notNull(), // 演算の対象 (統合では expire される古い方)
+  partnerId: uuid("partner_id"), // 統合で残す新しい方
+  scopeType: text("scope_type").notNull(),
+  scopeId: text("scope_id").notNull(),
+  status: text("status").notNull().default("proposed"), // proposed | applied | dismissed
+  window: text("window"), // 品質測定窓の判定: null (未評価) | pass | reject
+  detail: jsonb("detail").$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  decidedAt: timestamp("decided_at", { withTimezone: true, mode: "date" }),
+  decidedBy: text("decided_by"),
+}, (t) => [index("memory_ops_status_idx").on(t.status, t.kind)]);
+
+// 顕著度 (決定16): 採点器の版名と成分を一緒に残す。休眠 (dormant) は忘却の提案を
+// 適用した印で、順位には使わない (付けるだけ)。
+export const memorySalience = pgTable("memory_salience", {
+  memoryId: uuid("memory_id").primaryKey(),
+  score: doublePrecision("score").notNull(),
+  scorer: text("scorer").notNull(),
+  components: jsonb("components").$type<Record<string, number>>().notNull(),
+  dormant: boolean("dormant").notNull().default(false),
+  scoredAt: timestamp("scored_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+});
+
+// 二重索引 (決定15): 差し替え先の埋め込み模型で作る別名の索引。表ごとに模型は1つ
+// (混在禁止)。旧索引 (memories.embedding) はそのまま残し、切替は INDEX_SWITCH の定数。
+export const memoryEmbeddingsNext = pgTable("memory_embeddings_next", {
+  memoryId: uuid("memory_id").primaryKey(),
+  model: text("model").notNull(),
+  embedding: vector1536("embedding").notNull(),
+  builtAt: timestamp("built_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+});
+
+// 中断可能な整理ジョブの続きの位置 (決定14)
+export const jobCursors = pgTable("job_cursors", {
+  name: text("name").primaryKey(),
+  cursor: text("cursor"),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+});
+
 export type MemoryRow = typeof memories.$inferSelect;
 export type ApiTokenRow = typeof apiTokens.$inferSelect;
 
-const schema = { memories, memoryRevisions, apiTokens, idempotencyKeys, ratelimits, referenceLogs, memoryRefStats };
+const schema = {
+  memories, memoryRevisions, apiTokens, idempotencyKeys, ratelimits, referenceLogs, memoryRefStats,
+  memoryOps, memorySalience, memoryEmbeddingsNext, jobCursors,
+};
 
 // ===== db lazy client (src/db/index.ts) =====
 
@@ -465,6 +515,34 @@ export const embed = async (text: string): Promise<EmbeddingResult> => {
   return { embedding, model };
 }
 
+// 二重索引 (0004 §7 決定15, フェーズ4): 差し替え先の模型は EMBEDDING_MODEL_NEXT。
+// 接続先と鍵は *_NEXT が無ければ現行と同じ口を使う。次索引の表にだけ書き、
+// memories.embedding (旧索引) とは混ぜない。
+export const nextEmbeddingModel = (): string => {
+  const m = process.env.EMBEDDING_MODEL_NEXT;
+  if (!m) throw new Error("EMBEDDING_MODEL_NEXT が未設定 (次索引の模型)");
+  return m;
+};
+
+export const embedNext = async (text: string): Promise<EmbeddingResult> => {
+  const model = nextEmbeddingModel();
+  const base = process.env.EMBEDDING_BASE_URL_NEXT || process.env.EMBEDDING_BASE_URL;
+  const key = process.env.EMBEDDING_API_KEY_NEXT || process.env.EMBEDDING_API_KEY;
+  if (!base || !key) throw new Error("EMBEDDING_BASE_URL(_NEXT) / EMBEDDING_API_KEY(_NEXT) が未設定");
+  const res = await fetch(base.replace(/\/+$/, "") + "/embeddings", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + key },
+    body: JSON.stringify({ model, input: text.slice(0, 30000) }),
+    signal: AbortSignal.timeout(Number(process.env.EMBEDDING_TIMEOUT_MS ?? "15000")),
+  });
+  if (!res.ok) throw new Error("embedding (next) failed: HTTP " + res.status);
+  const json = (await res.json()) as { data: { embedding: number[] }[] };
+  const embedding = json.data[0]?.embedding;
+  if (!embedding) throw new Error("embedding (next) failed: empty response");
+  if (embedding.length !== 1536) throw new Error("embedding (next) の次元が 1536 でない: " + embedding.length);
+  return { embedding, model };
+};
+
 // L15 (改訂4, 2026-11-24): 旧実装は 5xx 全部 (過負荷で 429 を返すGemini が
 // 5xx も併発させる場面を含む) と全 TypeError (コードのバグも混ざる) を
 // 再試行し、負荷を隠して伸ばしていた。再試行は HTTP 503 とネットワーク系
@@ -573,6 +651,9 @@ export const EVENT_SOURCES: Record<string, readonly MemoryStatusT[]> = {
   delete:    ["active", "superseded", "expired"],
   // 復活 (#2, M05): 誤った削除・置換・期限切れを人間 (admin) が巻き戻す。
   restore:   ["superseded", "expired", "deleted"],
+  // 層昇格 (0004 §6 決定13, フェーズ4): 整理の提案を admin が適用した時だけ。
+  // trust を provisional → verified にし、approved_by/at を埋める。
+  promote:   ["active"],
 };
 
 export const assertEvent = (current: MemoryStatusT, event: string): void => {
@@ -1139,6 +1220,17 @@ export const CALIBRATION = {
   simhash_k: { value: 3, range: [2, 5], status: "provisional", basis: "Simhash の文字 k-gram (2026-12-09)" },
   simhash_hamming: { value: 3, range: [2, 4], status: "provisional", basis: "Simhash 候補の hamming しきい値 (0004 §5 決定10)" },
   rewrite_trigger_sim: { value: 0.55, range: [0.45, 0.65], status: "provisional", basis: "書き直しの発火: 首位類似度がこれ未満 (2026-12-09)" },
+  // 整理層 (0004 §6, フェーズ4 2026-12-09 askで本人確定・全て推奨案)
+  consolidate_cos: { value: 0.95, range: [0.9, 0.98], status: "provisional", basis: "統合の提案: 同じ scope の active で cos≧これ。同節2粒度ペアは除く (決定13)" },
+  demote_quantile: { value: 0.1, range: [0.05, 0.2], status: "provisional", basis: "忘却の提案: 基底活性 (鮮度+reflog)/2 の下位この割合 (決定13)" },
+  salience_floor: { value: 0.6, range: [0.5, 0.7], status: "provisional", basis: "非減衰の床: 顕著度がこれ以上なら忘却の対象外 (決定16)" },
+  salience_w_type: { value: 1 / 3, range: [0, 1], status: "provisional", basis: "顕著度 stat-v1 の型の希少性の重み (3成分の平均, 決定16)" },
+  salience_w_evidence: { value: 1 / 3, range: [0, 1], status: "provisional", basis: "顕著度 stat-v1 の根拠の強さの重み (3成分の平均, 決定16)" },
+  salience_w_reflog: { value: 1 / 3, range: [0, 1], status: "awaiting-data", basis: "顕著度 stat-v1 の参照信号の重み。本番に reflog の実績が無い (決定16)" },
+  promote_quiet_days: { value: 30, range: [14, 60], status: "provisional", basis: "層昇格の提案: 作成からこの日数以上・この日数訂正なし (決定13)" },
+  idle_minutes: { value: 10, range: [10, 10], status: "fixed", basis: "待機時間発火: 最終アクセスからの無通信 (決定14, 較正対象外)" },
+  job_budget_ms: { value: 20000, range: [10000, 40000], status: "provisional", basis: "整理ジョブ1回の実行時間の上限。超えたら scope の切れ目で中断し次回再開 (決定14)" },
+  job_batch: { value: 50, range: [20, 100], status: "provisional", basis: "整理ジョブ1回で採点する記憶の上限 (scope の切れ目で判定, 決定14)" },
 } satisfies Record<string, CalibrationItem>;
 
 export const RANK_PARAMS = {
@@ -1501,12 +1593,17 @@ export const fuseRewrite = (a: readonly string[], b: readonly string[], k: numbe
 // --- 検索: semantic 近傍（§5.2） ---
 // 候補の取得 (埋め込み1回+粒度別の近傍) と、その順位計算の文脈。較正器は
 // これを1問1回だけ呼び、重み・RRF 定数を差し替えて手元で並べ直す (API 費用を増やさない)。
-export const searchCandidates = async (p: SearchInput, q: string = p.q) => {
-  const { embedding: vec, model } = await embedWithRetry(queryForEmbedding(q));
+// index = "next" は二重索引 (決定15) の次索引 (memory_embeddings_next) を引く。
+// 問いの埋め込みも次索引の模型で作り、次索引に行が無い記憶は候補に出ない。
+export const searchCandidates = async (p: SearchInput, q: string = p.q, index: IndexName = "primary") => {
+  const { embedding: vec, model } = index === "next"
+    ? await embedNext(queryForEmbedding(q))
+    : await embedWithRetry(queryForEmbedding(q));
   const vecJson = JSON.stringify(vec);
+  const emb = index === "next" ? sql`${memoryEmbeddingsNext.embedding}` : sql`${memories.embedding}`;
   const conds = [
     eq(memories.status, "active"),
-    isNotNull(memories.embedding),
+    index === "next" ? eq(memoryEmbeddingsNext.model, model) : isNotNull(memories.embedding),
     eq(memories.scopeType, p.scope.type),
     eq(memories.scopeId, p.scope.id),
     inArray(memories.trust, p.trust),
@@ -1528,7 +1625,7 @@ export const searchCandidates = async (p: SearchInput, q: string = p.q) => {
   const lists = await vectorScanOn(db, async (tx) => {
     const out = [];
     for (const lc of listConds) {
-      out.push(await tx.select({
+      const base = tx.select({
         id: memories.id,
         type: memories.type,
         title: memories.title,
@@ -1541,10 +1638,14 @@ export const searchCandidates = async (p: SearchInput, q: string = p.q) => {
         createdAt: memories.createdAt,
         updatedAt: memories.updatedAt,
         tags: memories.tags,
-        similarity: sql<number>`1 - (embedding <=> ${vecJson}::vector)`,
-      }).from(memories)
+        similarity: sql<number>`1 - (${emb} <=> ${vecJson}::vector)`,
+      }).from(memories).$dynamic();
+      const joined = index === "next"
+        ? base.innerJoin(memoryEmbeddingsNext, eq(memoryEmbeddingsNext.memoryId, memories.id))
+        : base;
+      out.push(await joined
         .where(and(...conds, lc))
-        .orderBy(sql`embedding <=> ${vecJson}::vector`)
+        .orderBy(sql`${emb} <=> ${vecJson}::vector`)
         .limit(perList));
     }
     return out;
@@ -1564,7 +1665,14 @@ export const searchCandidates = async (p: SearchInput, q: string = p.q) => {
   };
 };
 
+// 索引の切替定数 (決定15・17): 検索が既定で引く索引。next へ切り替えた後も、
+// ここを primary に戻せば即座に巻き戻る (旧索引は物理削除するまで残っている)。
+export type IndexName = "primary" | "next";
+export const INDEX_SWITCH: { readonly active: IndexName } = { active: "primary" };
+
 export type SearchOptions = {
+  // 二重索引の比較 (評価器) 用。既定は INDEX_SWITCH.active
+  index?: IndexName;
   // 評価器だけが使う内部引数 (API と env には出さない): 構成の差し替え
   weights?: RankWeights;
   rrfK?: number;
@@ -1576,14 +1684,15 @@ export const searchMemories = async (p: SearchInput, opts: SearchOptions = {}) =
   const weights = opts.weights ?? RANK_PARAMS.weights;
   const rrfK = opts.rrfK ?? RANK_PARAMS.rrfK;
   const mode = opts.rewrite ?? (rewriteEnabled() ? "auto" : false);
-  const first = await searchCandidates(p);
+  const index = opts.index ?? INDEX_SWITCH.active;
+  const first = await searchCandidates(p, p.q, index);
   // ランキング層 (0004 §3・§4): 合成スコアで並べ、rank_profile と根拠カードを付ける
   let ranked: Array<(typeof first.cands)[number] & { profile: RankProfile & { rewrite?: { fused: true; q: string } } }> =
     rankCandidates(first.cands, first.ctx, weights, { rrfK }).slice(0, p.limit);
   const reason = mode === "force" ? "forced" : mode === "auto" ? shouldRewrite(ranked) : null;
   const rq = reason ? rewriteQuery(p.q) : null;
   if (rq) {
-    const second = await searchCandidates(p, rq);
+    const second = await searchCandidates(p, rq, index);
     const ranked2 = rankCandidates(second.cands, first.ctx, weights, { rrfK }).slice(0, p.limit);
     const byId = new Map([...ranked2, ...ranked].map((r) => [r.id, r]));
     ranked = fuseRewrite(ranked.map((r) => r.id), ranked2.map((r) => r.id), rrfK).slice(0, p.limit)
@@ -1597,6 +1706,7 @@ export const searchMemories = async (p: SearchInput, opts: SearchOptions = {}) =
   return {
     matched_by: ["semantic"] as string[],
     model: first.model,
+    index,
     rank: { weights, basis: "composite-v1+rrf", rrf_k: rrfK },
     rewrite: { enabled: mode !== false, triggered: rq !== null, reason: rq ? reason : null, q: rq },
     basetime,
@@ -1625,6 +1735,318 @@ export const searchMemories = async (p: SearchInput, opts: SearchOptions = {}) =
       },
     })),
   };
+};
+
+// ===== 整理層 (0004 §6 決定13・14・16, フェーズ4 2026-12-09 askで本人確定・全て推奨案) =====
+// 演算は「提案」を memory_ops に記録するだけで memories を変えない (適用は人)。
+//   統合: 同じ scope の active で cos≧consolidate_cos の組。同節2粒度ペア (投入器が
+//         意図して作る section/fixed の対) は除く。古い方を expire する提案。
+//   忘却: 自動の失効はしない。基底活性の下位 demote_quantile のうち顕著度が床未満の
+//         ものを「休眠」へ降格する提案。休眠は付けるだけで順位には使わない。
+//   層昇格: provisional → verified の提案。源へ一意に戻れ、作成から promote_quiet_days
+//         以上・同じ日数訂正なし、同じ源で衝突する active が無いこと。
+// 本番には reflog の実績がまだ無いので、活性化の低下は実質「古さ」で測ることになる。
+
+// 根拠の強さ: 源へ一意に戻れる=1、根拠あり=0.5、無し=0
+export const evidenceStrength = (evidence: readonly EvidenceItem[]): number => {
+  if (evidence.length === 0) return 0;
+  return evidenceCard(evidence).source.unique ? 1 : 0.5;
+};
+
+export type SalienceInput = { type: string; evidence: readonly EvidenceItem[]; reflog: number };
+export type SalienceScore = { score: number; scorer: string; components: { type: number; evidence: number; reflog: number } };
+
+// 顕著度採点器 (決定16): 版名で引く差し替え可能な口。統計版 stat-v1 のみ実装し、
+// 学習版は後知恵ラベル (検索で使われた実績) が溜まってから足す。
+export const SALIENCE_SCORERS: Record<string, (x: SalienceInput, tw: Record<string, number>) => SalienceScore> = {
+  "stat-v1": (x, tw) => {
+    const components = { type: tw[x.type] ?? 0, evidence: evidenceStrength(x.evidence), reflog: x.reflog };
+    const w = [CALIBRATION.salience_w_type.value, CALIBRATION.salience_w_evidence.value, CALIBRATION.salience_w_reflog.value];
+    const score = (w[0] * components.type + w[1] * components.evidence + w[2] * components.reflog) / (w[0] + w[1] + w[2]);
+    return { score, scorer: "stat-v1", components };
+  },
+};
+
+export const scoreSalience = (x: SalienceInput, tw: Record<string, number>, scorer = "stat-v1"): SalienceScore => {
+  const f = SALIENCE_SCORERS[scorer];
+  if (!f) throw new Error("unknown salience scorer: " + scorer);
+  return f(x, tw);
+};
+
+// 同節2粒度ペア: 両方が投入器の記憶 (knowledge-ingest) で evidence の ref を共有する
+export const isIngestSibling = (
+  a: { tags: readonly string[]; evidence: readonly EvidenceItem[] },
+  b: { tags: readonly string[]; evidence: readonly EvidenceItem[] },
+): boolean => {
+  if (!a.tags.includes("knowledge-ingest") || !b.tags.includes("knowledge-ingest")) return false;
+  const refs = new Set(a.evidence.map((e) => e.ref));
+  return b.evidence.some((e) => refs.has(e.ref));
+};
+
+// 基底活性 (忘却の物差し): (鮮度 + reflog) / 2。鮮度は時制意図なしの τ
+export const baseActivation = (x: { type: string; updatedAt: Date; reflog: number }, now: Date): number =>
+  (freshness(x.updatedAt, now, freshnessTauDays(x.type, "none")) + x.reflog) / 2;
+
+// 基底活性の下位 floor(n × demote_quantile) 件のうち、顕著度が床未満のもの
+export const selectDemotions = (items: ReadonlyArray<{ id: string; base: number; salience: number }>): string[] => {
+  const k = Math.floor(items.length * CALIBRATION.demote_quantile.value);
+  if (k <= 0) return [];
+  return [...items].sort((a, b) => a.base - b.base).slice(0, k)
+    .filter((x) => x.salience < CALIBRATION.salience_floor.value).map((x) => x.id);
+};
+
+export const promoteEligible = (
+  x: { trust: string; evidence: readonly EvidenceItem[]; createdAt: Date; lastCorrectAt: Date | null; conflicts: number },
+  now: Date,
+): boolean => {
+  const quiet = CALIBRATION.promote_quiet_days.value * 86400_000;
+  return x.trust === "provisional"
+    && evidenceCard(x.evidence).source.unique
+    && now.getTime() - x.createdAt.getTime() >= quiet
+    && (x.lastCorrectAt === null || now.getTime() - x.lastCorrectAt.getTime() >= quiet)
+    && x.conflicts === 0;
+};
+
+const opKeyOf = (kind: string, memoryId: string, partnerId: string | null) =>
+  kind + ":" + memoryId + ":" + (partnerId ?? "-");
+
+type OpDraft = { kind: "consolidate" | "demote" | "promote"; memoryId: string; partnerId: string | null; detail: Record<string, unknown> };
+
+// 1つの scope を整理する: 顕著度の採点 (memory_salience) と提案の記録 (memory_ops)
+const consolidateScope = async (scope: { type: string; id: string }, now: Date) => {
+  const rows = await db.select({
+    id: memories.id, type: memories.type, evidence: memories.evidence, tags: memories.tags, trust: memories.trust,
+    createdAt: memories.createdAt, updatedAt: memories.updatedAt,
+  }).from(memories)
+    .where(and(eq(memories.status, "active"), eq(memories.scopeType, scope.type), eq(memories.scopeId, scope.id)));
+  if (rows.length === 0) return { scored: 0, proposed: 0 };
+  const ids = rows.map((r) => r.id);
+  const [counts, stats] = await Promise.all([typeCountsIn(scope), refStatsFor(ids)]);
+  const tw = typeWeights(counts);
+  const reflogOf = (id: string) => reflogStrength(stats.get(id) ?? null, now).value;
+
+  // 顕著度 (決定16)。休眠の印は保ったまま点だけ更新する
+  const scored = rows.map((r) => ({ r, s: scoreSalience({ type: r.type, evidence: r.evidence, reflog: reflogOf(r.id) }, tw) }));
+  await db.insert(memorySalience)
+    .values(scored.map(({ r, s }) => ({ memoryId: r.id, score: s.score, scorer: s.scorer, components: s.components, scoredAt: now })))
+    .onConflictDoUpdate({
+      target: memorySalience.memoryId,
+      set: { score: sql`excluded.score`, scorer: sql`excluded.scorer`, components: sql`excluded.components`, scoredAt: sql`excluded.scored_at` },
+    });
+
+  const drafts: OpDraft[] = [];
+  const byId = new Map(rows.map((r) => [r.id, r]));
+
+  // 統合: 同 scope 内の cos≧consolidate_cos の組 (自己結合。個人の scope は小さい)
+  const pairs = await db.execute(sql`
+    SELECT a.id AS a, b.id AS b, 1 - (a.embedding <=> b.embedding) AS cos
+    FROM memories a JOIN memories b
+      ON a.scope_type = b.scope_type AND a.scope_id = b.scope_id AND a.id < b.id
+    WHERE a.status = 'active' AND b.status = 'active'
+      AND a.embedding IS NOT NULL AND b.embedding IS NOT NULL
+      AND a.embedding_model = b.embedding_model
+      AND a.scope_type = ${scope.type} AND a.scope_id = ${scope.id}
+      AND (a.embedding <=> b.embedding) <= ${1 - CALIBRATION.consolidate_cos.value}`);
+  for (const p of pairs as unknown as Array<{ a: string; b: string; cos: number | string }>) {
+    const x = byId.get(p.a);
+    const y = byId.get(p.b);
+    if (!x || !y || isIngestSibling(x, y)) continue;
+    const [older, newer] = x.createdAt.getTime() <= y.createdAt.getTime() ? [x, y] : [y, x];
+    drafts.push({ kind: "consolidate", memoryId: older.id, partnerId: newer.id, detail: { cos: Number(p.cos), keep: newer.id } });
+  }
+
+  // 忘却: 休眠降格の提案
+  const salienceOf = new Map(scored.map(({ r, s }) => [r.id, s.score]));
+  const items = rows.map((r) => ({ id: r.id, base: baseActivation({ type: r.type, updatedAt: r.updatedAt, reflog: reflogOf(r.id) }, now), salience: salienceOf.get(r.id)! }));
+  const baseOf = new Map(items.map((i) => [i.id, i.base]));
+  for (const id of selectDemotions(items)) {
+    drafts.push({ kind: "demote", memoryId: id, partnerId: null, detail: { base: baseOf.get(id), salience: salienceOf.get(id), floor: CALIBRATION.salience_floor.value } });
+  }
+
+  // 層昇格: 最後の訂正時刻と、同じ源を引く他の active (同節2粒度ペアを除く) の数
+  const provisional = rows.filter((r) => r.trust === "provisional" && evidenceCard(r.evidence).source.unique);
+  if (provisional.length > 0) {
+    const corr = await db.select({ id: memoryRevisions.memoryId, at: sql<Date>`max(${memoryRevisions.changedAt})` })
+      .from(memoryRevisions)
+      .where(and(inArray(memoryRevisions.memoryId, provisional.map((r) => r.id)), eq(memoryRevisions.event, "correct")))
+      .groupBy(memoryRevisions.memoryId);
+    const lastCorrect = new Map(corr.map((c) => [c.id, new Date(c.at)]));
+    for (const r of provisional) {
+      const src = evidenceCard(r.evidence).source.refs.find((x) => x.restorable)!.ref;
+      const conflicts = rows.filter((o) => o.id !== r.id && o.evidence.some((e) => e.ref === src) && !isIngestSibling(r, o)).length;
+      if (promoteEligible({ trust: r.trust, evidence: r.evidence, createdAt: r.createdAt, lastCorrectAt: lastCorrect.get(r.id) ?? null, conflicts }, now)) {
+        drafts.push({ kind: "promote", memoryId: r.id, partnerId: null, detail: { source: src } });
+      }
+    }
+  }
+
+  if (drafts.length > 0) {
+    await db.insert(memoryOps).values(drafts.map((d) => ({
+      opKey: opKeyOf(d.kind, d.memoryId, d.partnerId),
+      kind: d.kind, memoryId: d.memoryId, partnerId: d.partnerId,
+      scopeType: scope.type, scopeId: scope.id, detail: d.detail, createdAt: now,
+    }))).onConflictDoNothing({ target: memoryOps.opKey });
+  }
+  return { scored: rows.length, proposed: drafts.length };
+};
+
+// 待機時間発火 (決定14): 最終アクセス (参照ログ) から idle_minutes の無通信
+export const isIdle = async (now: Date = new Date()): Promise<boolean> => {
+  const [r] = await db.select({ last: sql<Date | null>`max(${referenceLogs.createdAt})` }).from(referenceLogs);
+  if (!r?.last) return true;
+  return now.getTime() - new Date(r.last).getTime() >= CALIBRATION.idle_minutes.value * 60_000;
+};
+
+const JOB_NAME = "consolidate";
+const scopeKey = (s: { type: string; id: string }) => s.type + "\u0000" + s.id;
+
+// 整理ジョブ: scope 単位に進め、実行時間 (job_budget_ms) か件数 (job_batch) の上限を
+// 超えたら scope の切れ目で中断し、続きの位置を job_cursors に残す (次の待機時間に再開)。
+// scope を指定したときはその scope だけを整理し、続きの位置は触らない。
+export const runConsolidationJob = async (
+  opts: { scope?: { type: string; id: string }; now?: Date; budgetMs?: number; batch?: number } = {},
+): Promise<{ done: boolean; scopes: number; scored: number; proposed: number; cursor: string | null }> => {
+  const now = opts.now ?? new Date();
+  if (opts.scope) {
+    const r = await consolidateScope(opts.scope, now);
+    return { done: true, scopes: 1, ...r, cursor: null };
+  }
+  const started = Date.now();
+  const budget = opts.budgetMs ?? CALIBRATION.job_budget_ms.value;
+  const batch = opts.batch ?? CALIBRATION.job_batch.value;
+  const [cur] = await db.select().from(jobCursors).where(eq(jobCursors.name, JOB_NAME)).limit(1);
+  const after = cur?.cursor ?? null;
+  const scopes = (await db.selectDistinct({ type: memories.scopeType, id: memories.scopeId }).from(memories)
+    .where(eq(memories.status, "active")))
+    .sort((a, b) => (scopeKey(a) < scopeKey(b) ? -1 : scopeKey(a) > scopeKey(b) ? 1 : 0))
+    .filter((s) => after === null || scopeKey(s) > after);
+  let scored = 0;
+  let proposed = 0;
+  let n = 0;
+  let last: string | null = after;
+  for (const sc of scopes) {
+    if (n > 0 && (Date.now() - started >= budget || scored >= batch)) break;
+    const r = await consolidateScope(sc, now);
+    scored += r.scored;
+    proposed += r.proposed;
+    last = scopeKey(sc);
+    n++;
+  }
+  const done = n === scopes.length;
+  const cursor = done ? null : last;
+  await db.insert(jobCursors).values({ name: JOB_NAME, cursor, updatedAt: now })
+    .onConflictDoUpdate({ target: jobCursors.name, set: { cursor, updatedAt: now } });
+  return { done, scopes: n, scored, proposed, cursor };
+};
+
+// 書込時の採点 (決定16)。失敗しても書込は落とさない (補助表が未作成の環境等)
+export const scoreOnWrite = async (row: Pick<MemoryRow, "id" | "type" | "evidence" | "scopeType" | "scopeId">): Promise<void> => {
+  try {
+    const tw = typeWeights(await typeCountsIn({ type: row.scopeType, id: row.scopeId }));
+    const s = scoreSalience({ type: row.type, evidence: row.evidence, reflog: 0 }, tw);
+    await db.insert(memorySalience)
+      .values({ memoryId: row.id, score: s.score, scorer: s.scorer, components: s.components })
+      .onConflictDoUpdate({
+        target: memorySalience.memoryId,
+        set: { score: s.score, scorer: s.scorer, components: s.components, scoredAt: new Date() },
+      });
+  } catch (e) {
+    console.error("memory_salience write skipped:", e instanceof Error ? e.message : e);
+  }
+};
+
+// --- 提案の適用 (admin)。品質測定窓が pass の提案だけ (force で例外) ---
+export type OpRow = typeof memoryOps.$inferSelect;
+
+export const applyOp = async (id: string, by: string, force: boolean): Promise<OpRow> => {
+  return writeTx(db, async (tx) => {
+    const [op] = await tx.select().from(memoryOps).where(eq(memoryOps.id, id)).limit(1).for("update");
+    if (!op) throw new ApiError(404, "not-found", "提案が無い");
+    if (op.status !== "proposed") throw new ConflictError("op-not-proposed", [], "提案は既に " + op.status);
+    if (op.window !== "pass" && !force) {
+      throw new ConflictError("window-not-passed", [], "品質測定窓が pass でない (window=" + (op.window ?? "未評価") + ")。force=true で上書き");
+    }
+    const now = new Date();
+    const note = "memory_ops " + op.id + " (" + op.kind + (op.partnerId ? " → keep " + op.partnerId : "") + ")"
+      + (op.window !== "pass" ? " force" : "");
+    if (op.kind === "consolidate" || op.kind === "promote") {
+      const [old] = await tx.select().from(memories).where(eq(memories.id, op.memoryId)).limit(1).for("update");
+      if (!old) throw new ConflictError("target-missing", [], "対象が無い");
+      const event = op.kind === "consolidate" ? "expire" : "promote";
+      assertEvent(old.status, event);
+      if (op.kind === "promote" && old.trust !== "provisional") {
+        throw new ConflictError("invalid-transition", [], "trust が provisional でない");
+      }
+      const rev = await nextRevision(tx, old.id, old.revision);
+      await tx.insert(memoryRevisions).values({
+        memoryId: old.id, revision: rev, snapshot: snapshot(old), event, changedBy: by, changedAt: now, note,
+      });
+      await tx.update(memories)
+        .set(op.kind === "consolidate"
+          ? { status: "expired", revision: rev, updatedAt: now }
+          : { trust: "verified", approvedBy: by, approvedAt: now, revision: rev, updatedAt: now })
+        .where(eq(memories.id, old.id));
+    } else if (op.kind === "demote") {
+      // 休眠は補助表の印だけ (memories は変えない)
+      await tx.insert(memorySalience)
+        .values({ memoryId: op.memoryId, score: Number(op.detail.salience ?? 0), scorer: "stat-v1", components: {}, dormant: true })
+        .onConflictDoUpdate({ target: memorySalience.memoryId, set: { dormant: true } });
+    }
+    const [row] = await tx.update(memoryOps)
+      .set({ status: "applied", decidedAt: now, decidedBy: by })
+      .where(eq(memoryOps.id, op.id)).returning();
+    return row;
+  });
+};
+
+export const dismissOp = async (id: string, by: string): Promise<OpRow> => {
+  const [row] = await db.update(memoryOps)
+    .set({ status: "dismissed", decidedAt: new Date(), decidedBy: by })
+    .where(and(eq(memoryOps.id, id), eq(memoryOps.status, "proposed"))).returning();
+  if (row) return row;
+  const [op] = await db.select().from(memoryOps).where(eq(memoryOps.id, id)).limit(1);
+  if (!op) throw new ApiError(404, "not-found", "提案が無い");
+  throw new ConflictError("op-not-proposed", [], "提案は既に " + op.status);
+};
+
+export const opView = (o: OpRow) => ({
+  id: o.id, kind: o.kind, memory_id: o.memoryId, partner_id: o.partnerId,
+  scope: { type: o.scopeType, id: o.scopeId }, status: o.status, window: o.window, detail: o.detail,
+  created_at: o.createdAt.toISOString(), decided_at: o.decidedAt?.toISOString() ?? null, decided_by: o.decidedBy,
+});
+
+// ===== 二重索引の構築 (0004 §7 決定15) =====
+// 既定は dry-run (件数だけ)。write で欠けている行だけを次索引の模型で埋める。
+// 次索引の表に別の模型の行があれば混在になるので止める。
+export const buildNextIndex = async (
+  opts: { model: string; write: boolean; scope?: { type: string; id: string }; limit?: number },
+): Promise<{ model: string; total: number; missing: number; embedded: number; est_chars: number }> => {
+  const [other] = await db.select({ model: memoryEmbeddingsNext.model }).from(memoryEmbeddingsNext)
+    .where(sql`${memoryEmbeddingsNext.model} <> ${opts.model}`).limit(1);
+  if (other) throw new Error("memory_embeddings_next に別の模型 (" + other.model + ") の行がある (混在禁止)");
+  const conds = [
+    eq(memories.status, "active"),
+    opts.scope ? eq(memories.scopeType, opts.scope.type) : undefined,
+    opts.scope ? eq(memories.scopeId, opts.scope.id) : undefined,
+  ].filter(Boolean);
+  const rows = await db.select({ id: memories.id, title: memories.title, content: memories.content, has: memoryEmbeddingsNext.memoryId })
+    .from(memories)
+    .leftJoin(memoryEmbeddingsNext, eq(memoryEmbeddingsNext.memoryId, memories.id))
+    .where(and(...conds));
+  const missing = rows.filter((r) => r.has === null);
+  // 埋め込む文字列は書込時と同じ「title\ncontent」(旧索引との対応を保つ)
+  const est_chars = missing.reduce((a, r) => a + Math.min(30000, r.title.length + 1 + r.content.length), 0);
+  let embedded = 0;
+  if (opts.write) {
+    if (nextEmbeddingModel() !== opts.model) throw new Error("--model と EMBEDDING_MODEL_NEXT が一致しない");
+    for (const r of missing.slice(0, opts.limit ?? missing.length)) {
+      const { embedding, model } = await embedNext(r.title + "\n" + r.content);
+      await db.insert(memoryEmbeddingsNext).values({ memoryId: r.id, model, embedding })
+        .onConflictDoNothing({ target: memoryEmbeddingsNext.memoryId });
+      embedded++;
+    }
+  }
+  return { model: opts.model, total: rows.length, missing: missing.length, embedded, est_chars };
 };
 
 // --- 前提の要約（GET /memory/context, §5.2） ---
@@ -2154,6 +2576,9 @@ app.post("/memory", requireWrite, async (c) => {
   try {
     const row = await createMemory(parsed.data, "token:" + token.name, "provisional", idem ?? undefined);
     reflog(c, "write", token.name, row.scopeType, row.scopeId, parsed.data.title, 1);
+    // 顕著度の書込時採点 (0004 §6 決定16)。応答を遅らせず、失敗しても書込は落とさない
+    const scored = scoreOnWrite(row);
+    try { c.executionCtx.waitUntil(scored); } catch { /* vercel dev 外では fire-and-forget */ }
     return c.json(memView(row), 201);
   } catch (e) {
     if (e instanceof IdemReplay) {
@@ -2345,6 +2770,57 @@ app.post("/memory/:id/restore", requireAdmin, async (c) => {
   }
 });
 
+// --- 整理の提案 (0004 §6 決定13, フェーズ4): 一覧・適用・却下は admin だけ ---
+const OpsQuery = z.object({
+  status: z.enum(["proposed", "applied", "dismissed"]).optional(),
+  kind: z.enum(["consolidate", "demote", "promote"]).optional(),
+  limit: z.number().int().min(1).max(200).default(50),
+});
+const ApplyOpInput = z.object({ force: z.boolean().default(false) });
+
+const opConflict = (c: any, e: unknown) => {
+  if (e instanceof ConflictError) {
+    return c.json({ type: ERRORS_DOC_URL, title: "op conflict", status: 409, detail: e.message, subtype: e.subtype }, 409);
+  }
+  return conflictOrError(c, e);
+};
+
+app.get("/admin/ops", requireAdmin, async (c) => {
+  const parsed = parseBody(OpsQuery)({
+    status: c.req.query("status") || undefined,
+    kind: c.req.query("kind") || undefined,
+    limit: Number(c.req.query("limit") ?? 50),
+  });
+  if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
+  const conds = [
+    parsed.data.status ? eq(memoryOps.status, parsed.data.status) : undefined,
+    parsed.data.kind ? eq(memoryOps.kind, parsed.data.kind) : undefined,
+  ].filter(Boolean);
+  const rows = await db.select().from(memoryOps).where(and(...conds))
+    .orderBy(desc(memoryOps.createdAt)).limit(parsed.data.limit);
+  return c.json({ ops: rows.map(opView) });
+});
+
+app.post("/admin/ops/:id/apply", requireAdmin, async (c) => {
+  if (!isUuid(c.req.param("id"))) return problem(c, 404, "not-found");
+  const parsed = parseBody(ApplyOpInput)(await c.req.json().catch(() => ({})));
+  if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
+  try {
+    return c.json(opView(await applyOp(c.req.param("id"), "token:" + c.get("token").name, parsed.data.force)));
+  } catch (e) {
+    return opConflict(c, e);
+  }
+});
+
+app.post("/admin/ops/:id/dismiss", requireAdmin, async (c) => {
+  if (!isUuid(c.req.param("id"))) return problem(c, 404, "not-found");
+  try {
+    return c.json(opView(await dismissOp(c.req.param("id"), "token:" + c.get("token").name)));
+  } catch (e) {
+    return opConflict(c, e);
+  }
+});
+
 // --- cron（Vercel は GET で叩く; Authorization: Bearer CRON_SECRET） ---
 const cronGuard = createMiddleware<Env>(async (c, next) => {
   const secret = process.env.CRON_SECRET;
@@ -2357,6 +2833,19 @@ const cronGuard = createMiddleware<Env>(async (c, next) => {
 });
 app.get("/cron/ttl-sweep", cronGuard, async (c) => c.json({ expired: await ttlSweep() }));
 app.post("/cron/ttl-sweep", cronGuard, async (c) => c.json({ expired: await ttlSweep() }));
+// 整理ジョブ (0004 §6 決定14): 10分毎に叩かれ、最終アクセスから idle_minutes の
+// 無通信のときだけ小刻みに走る。補助表が未作成 (db:push 前) でも 500 にしない。
+const consolidateResponse = async () => {
+  try {
+    if (!(await isIdle())) return { ran: false, reason: "busy" };
+    return { ran: true, ...(await runConsolidationJob()) };
+  } catch (e) {
+    console.error("consolidate skipped:", e instanceof Error ? e.message : e);
+    return { ran: false, reason: "unavailable" };
+  }
+};
+app.get("/cron/consolidate", cronGuard, async (c) => c.json(await consolidateResponse()));
+app.post("/cron/consolidate", cronGuard, async (c) => c.json(await consolidateResponse()));
 app.get("/cron/audit-export", cronGuard, async (c) => c.json(await auditExportResponse()));
 app.post("/cron/audit-export", cronGuard, async (c) => c.json(await auditExportResponse()));
 

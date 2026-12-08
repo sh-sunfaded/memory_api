@@ -41,6 +41,9 @@ const validScope = (s: { type: string; id: string }): boolean => {
 
 const main = async () => {
   const asJson = process.argv.includes("--json");
+  // 二重索引 (0004 §7 決定15・17, フェーズ4): --index next で次索引の golden を回す
+  const ia = process.argv.indexOf("--index");
+  const index = ia >= 0 && process.argv[ia + 1] === "next" ? "next" as const : "primary" as const;
 
   // Secretプレースホルダーの事前検出(vercel env pull は Secret 値を埋めない)
   for (const name of ["EMBEDDING_BASE_URL", "EMBEDDING_API_KEY", "EMBEDDING_MODEL"]) {
@@ -72,7 +75,7 @@ const main = async () => {
       continue;
     }
     const t0 = performance.now();
-    const res = await searchMemories(parsed.data);
+    const res = await searchMemories(parsed.data, { index });
     const ms = performance.now() - t0;
     latencies.push(ms);
     const ids = res.results.map((r) => r.id);
@@ -87,7 +90,7 @@ const main = async () => {
     const trigger = shouldRewrite(res.results);
     let rewriteRank: number | null = null;
     if (!hit || trigger !== null) {
-      const rw = await searchMemories(parsed.data, { rewrite: "force" });
+      const rw = await searchMemories(parsed.data, { rewrite: "force", index });
       const j = rw.results.map((r) => r.id).indexOf(row.expected);
       rewriteRank = rw.rewrite.triggered ? (j < 0 ? null : j + 1) : rank;
     }
@@ -107,6 +110,7 @@ const main = async () => {
   const sortedLat = [...latencies].sort((a, b) => a - b);
   const report = {
     date: new Date().toISOString(),
+    index,
     model: process.env.EMBEDDING_MODEL ?? null,
     threshold: process.env.SIM_THRESHOLD ?? "0.85",
     queries: rows.length,

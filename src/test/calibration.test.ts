@@ -27,6 +27,10 @@ describe("CALIBRATION (較正レジストリ)", () => {
       candidates_multiplier: 3, candidates_min: 30,
       chunk_chars: 1200, simhash_k: 3, simhash_hamming: 3,
       rewrite_trigger_sim: 0.55,
+      // フェーズ4 (整理層, 2026-12-09)
+      consolidate_cos: 0.95, demote_quantile: 0.1, salience_floor: 0.6,
+      salience_w_type: 1 / 3, salience_w_evidence: 1 / 3, salience_w_reflog: 1 / 3,
+      promote_quiet_days: 30, idle_minutes: 10, job_budget_ms: 20000, job_batch: 50,
     });
   });
   it("各項目は範囲 (下限≦値≦上限)・状態・根拠を持つ", () => {

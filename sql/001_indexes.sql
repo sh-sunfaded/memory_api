@@ -11,3 +11,8 @@ CREATE INDEX IF NOT EXISTS memories_embedding_hnsw_idx
 -- 未使用。将来のハイブリッド検索 (キーワードtrigram + ベクトル) のための先行配置。
 CREATE INDEX IF NOT EXISTS memories_trgm_idx
   ON memories USING gin ((title || ' ' || content) gin_trgm_ops);
+
+-- 二重索引 (0004 §7 決定15, フェーズ4 2026-12-09): 次索引の補助表に近傍索引。
+-- 既存の memories の索引は変えない。表ごとに模型は1つ (混在禁止)。
+CREATE INDEX IF NOT EXISTS memory_embeddings_next_hnsw_idx
+  ON memory_embeddings_next USING hnsw (embedding vector_cosine_ops);

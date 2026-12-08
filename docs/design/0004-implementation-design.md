@@ -87,10 +87,24 @@ A(m, q) = w0
 - **発火条件 (決定14)**: 対話の合間の待機時間に小刻みに発火する (夜間一括でない)。既存cron (`/cron/ttl-sweep` 毎時) とは別に、最終アクセスからN分 (初期値10分、較正対象外) の無通信を条件とする短時間ジョブとする。1回の実行時間に上限を設け中断可能にする (次の待機時間に再開)。
 - **顕著度採点器 (決定16)**: 書き込み時に顕著度を採点し、採点器は差し替え可能な部品とする。初手は統計版 (型別の希少性・evidence有無・参照信号の統計)、後知恵ラベル (検索で使われた実績) が溜まったら学習版へ昇格する段構え。希少だが重要な記憶は非減衰の床 (顕著度が減衰で下限を割らない下限値) で保護する。
 
+- **フェーズ4の実装 (2026-12-09、着手時の6点はaskで本人確定・全て推奨案)**:
+  1. **適用方式: 提案のみ・適用は人**。整理ジョブは演算を補助表 `memory_ops` に「提案」として記録するだけで、`memories` を変えない。admin が `GET /admin/ops` で見て、`POST /admin/ops/:id/apply` で適用、`/dismiss` で退ける。適用は既存のイベント経由で履歴が残る: 統合は古い方を `expire` (履歴の note に残す側の id)、層昇格は新イベント `promote` (active のみ、trust を verified にし approved_by/at を埋める)。忘却 (休眠) は補助表 `memory_salience.dormant` の印だけで、`memories` は変えない。expire は `restore` で戻せる。同じ提案 (kind・対象・相手) は `op_key` で一意にし、退けた提案も再提案しない。
+  2. **保守的な3演算**: 統合 = 同じ scope の active で cos ≧ 0.95 の組 (同じ埋め込み模型同士)。両方が投入器の記憶 (`knowledge-ingest`) で evidence の ref を共有する同節2粒度ペアは意図的なので除く。古い方 (created_at) を expire する提案。忘却 = 自動失効はしない。基底活性 (鮮度 + reflog)/2 (鮮度は時制意図なしの τ) の下位10% (floor(n×0.1) 件) のうち顕著度が床未満のものを休眠へ降格する提案。休眠は順位に使わない。層昇格 = provisional → verified の提案。条件は、根拠カードが源の一意復元を満たす・作成から30日以上・30日訂正なし・同じ源を引く他の active (同節2粒度ペアを除く) が無いこと。本番に reflog の実績が無い間は、活性化の低下は実質「古さ」で測る。
+  3. **発火: cron 10分毎**。`vercel.json` に `/cron/consolidate` (`*/10 * * * *`) を足した (rewrite は1本のまま)。参照ログ (`reference_logs`) の最終記録から10分以上の無通信のときだけ走り、そうでなければ `{ran:false, reason:"busy"}`。1回の上限は20秒または50件で、scope の切れ目で中断し続きの位置を補助表 `job_cursors` に残す (次回再開)。補助表が未作成でも 500 にせず `{ran:false, reason:"unavailable"}`。
+  4. **顕著度 stat-v1**: salience = (型の希少性 tw + 根拠の強さ + 参照信号) / 3。根拠の強さは源へ一意に戻れる=1・根拠あり=0.5・無し=0、参照信号は reflog の要約値。書込時 (`POST /memory` の応答後、失敗しても書込は落とさない) と整理ジョブで採点し、`memory_salience` に採点器の版名・成分と一緒に記録する。床 0.6 以上は忘却の対象外。採点器は版名で引く口 (`SALIENCE_SCORERS`) で、学習版は後知恵ラベルが溜まるまで実装しない。床と3成分の重みは較正レジストリに登録した。
+  5. **適用の関門: 品質測定窓**。`npm run ops:window` が未評価の提案ごとに、提案を仮想適用した状態 (統合で expire される id を候補から除く) で golden を回し、現状と縮小ペア比較する。top-1/top-3 が下がらず RR@10 差で有意に負けていなければ pass、そうでなければ reject。既定は report だけで、`--record` で判定を `memory_ops.window` に書く (本人が実行)。apply は pass の提案だけを受け付け、未評価・reject は `force=true` が無ければ 409 (`window-not-passed`)。忘却と層昇格は順位に効かない (休眠は印だけ、既定の trust 絞り込みは verified と provisional の両方) ので、仮想適用しても候補は変わらず pass になる。golden の scope 外の提案は golden で測れないので `coverage: none` と記録する。
+  - 較正レジストリへ追加: `consolidate_cos` 0.95・`demote_quantile` 0.1・`salience_floor` 0.6・`salience_w_type/evidence/reflog` 各1/3 (reflog は awaiting-data)・`promote_quiet_days` 30・`idle_minutes` 10 (fixed、較正対象外)・`job_budget_ms` 20000・`job_batch` 50。
+
 ## 7. 移行 (会議決定15・17)
 
 - **二重索引 (決定15)**: 埋め込み模型の差し替え時は、旧索引を保持したまま新索引を別名 (列または補助表) で構築し、較正 (§8) で新旧を比較した後に切替える。旧索引の物理削除は切替後、本人確認のタイミングで行う。
 - **巻き戻しの常設 (決定17)**: 巻き戻しは一回限りのバックアップでなく、評価器の一部として常設する。評価器は新旧 (または現行と実験) の索引・重みで同じgoldenを回して比較でき、劣化時には定数切替で即座に戻せる。旧索引は新索引の構築材料 (再埋め込みの対) としても使う。
+
+- **フェーズ4の実装 (2026-12-09、askで本人確定・推奨案「仕組みを今作る」)**: 差し替え先の模型はまだ無いので、仕組みだけを作り本番の索引は変えない。
+  - **次索引**: 補助表 `memory_embeddings_next` (memory_id・model・vector(1536)・built_at) と HNSW 索引 (`sql/001_indexes.sql`)。既存表と既存索引は無変更。表ごとに模型は1つで、別の模型の行があれば構築を止める (混在禁止)。模型は `EMBEDDING_MODEL_NEXT` (接続先と鍵は `*_NEXT` が無ければ現行と同じ口)。
+  - **構築**: `npm run reindex -- --model <名>` は既定 dry-run (件数と埋め込む文字数の見積もり)。`--write` で欠けている行だけを埋める (`--limit` で件数を絞れる)。埋め込む文字列は書込時と同じ `title\ncontent`。本番への `--write` は本人が実行する。
+  - **切替と巻き戻し**: 検索が引く索引は定数 `INDEX_SWITCH.active` (既定 primary)。next に切り替えた後も primary に戻せば即巻き戻る。検索の応答に `index` を載せる。旧索引の物理削除は実装しない (切替後に本人が行う)。
+  - **比較**: 評価器に `npm run eval -- --index next` と、新旧の縮小ペア比較 `npm run eval:compare` (判定は品質測定窓と同じ: next が top-1/top-3 を下げず有意に負けなければ pass) を足した。候補は1問1回取得の共有部品 (`src/eval/shared-candidates.ts`) を使う。
 
 ## 8. 検収・評価 (会議決定8・18〜19)
 
@@ -118,3 +132,4 @@ A(m, q) = w0
 - v0.2 (2026-12-09): フェーズ1 (ランキング層) 実装。§3・§4へ実装時の確定5点と露出形を追記。重み挙動不変のため golden 30問は top-1 28/30・top-3 30/30・GATE PASS (基線と同値、`npm run eval`)。unit 34→55・全体 136→161 tests (ローカルの使い捨てPostgres+pgvectorで全緑)。本番DBへの `memory_ref_stats` 作成 (`db:push`) は本人の作業として残す (未作成でも検索は reflog=0 で動く)。
 - v0.3 (2026-12-09): フェーズ2 (索引と投入・クエリ処理) 実装。§5へ実装時の確定4点、§9へ観察点の記録を追記。golden 30問は top-1 28/30・top-3 30/30・GATE PASS (基線と同値、`npm run eval`、正規化既定on)。p50 1862→2499ms (粒度3表の近傍取得のため。ローカル→Neon計測)。unit 55→83・全体 161→191 tests。
 - v0.4 (2026-12-09): フェーズ3 (検収拡張) 実装。§8へ実装時の確定5点と較正結果を追記。golden 30問は top-1 28/30・top-3 30/30・GATE PASS (基線と同値)。重みは有意な勝者なしで据え置き。unit 83→115・全体 191→226 tests。評価器 (`npm run eval`) が終了しない問題も直した (明示的に終了)。
+- v0.5 (2026-12-09): フェーズ4 (整理層・移行) 実装。§6・§7へ実装時の確定6点を追記。整理は提案のみで適用は人 (品質測定窓 pass のみ)、二重索引は仕組みだけで本番の索引は無変更。golden 30問は top-1 28/30・top-3 30/30・GATE PASS (基線と同値)。unit 115→128・全体 226→250 tests。本番DBへの補助表4つ (`memory_ops`・`memory_salience`・`memory_embeddings_next`・`job_cursors`) の作成 (`db:push`) と次索引の HNSW 索引 (`sql/001_indexes.sql`) の適用は本人の作業として残す (未作成でも検索・書込は動き、整理 cron は `unavailable` を返す)。

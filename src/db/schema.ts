@@ -19,9 +19,13 @@ export {
 export {
   apiTokens,
   idempotencyKeys,
+  jobCursors,
   memories,
+  memoryEmbeddingsNext,
+  memoryOps,
   memoryRefStats,
   memoryRevisions,
+  memorySalience,
   ratelimits,
   referenceLogs,
 } from "../../api/[...path]";

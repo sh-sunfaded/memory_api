@@ -69,3 +69,22 @@ export const rangeOf = (adopted: ConfigResult, results: readonly ConfigResult[])
     rrf_k: span((c) => c.rrfK),
   };
 };
+
+// 品質測定窓 (0004 §6 決定13, フェーズ4 2026-12-09 askで本人確定): 整理の提案を
+// 仮想的に適用した状態 (after) と現状 (before) を同じ golden でペア比較する。
+// top-1/top-3 が下がらず、RR@10 差で有意に負けていなければ pass、そうでなければ reject。
+// 適用 (POST /admin/ops/:id/apply) は pass の提案だけを受け付ける。
+export type WindowSide = { outcomes: QueryOutcome[]; top1: number; top3: number };
+
+export const windowVerdict = (before: WindowSide, after: WindowSide) => {
+  const c = comparePaired(after.outcomes, before.outcomes);
+  const worse = c.t.p < ALPHA && c.t.mean < 0;
+  const verdict: "pass" | "reject" =
+    after.top1 >= before.top1 && after.top3 >= before.top3 && !worse ? "pass" : "reject";
+  return {
+    verdict,
+    top1: { before: before.top1, after: after.top1 },
+    top3: { before: before.top3, after: after.top3 },
+    wins: c.wins, losses: c.losses, ties: c.ties, t_p: c.t.p,
+  };
+};
