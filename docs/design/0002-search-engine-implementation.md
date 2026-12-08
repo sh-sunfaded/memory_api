@@ -182,3 +182,4 @@ flowchart LR
 - v0.1続き (投入器の実装, 2026-12-07): 2粒度の分割器・版リンク3点組・CLI (`npm run ingest`) を実装 (commit b612fb39、CI全緑・tests 127/127)。固定長の既定1200は仮置きで粒度較正 (埋め込み模型と対) 待ち。
 - v0.1続き (範囲オプションの実装, 2026-12-08): 投入器CLIに単位範囲オプション `--from-unit`/`--to-unit` を追加 (rate limit 60/h の窓あたり分割投入。選択は単位配列の通し番号で、粒度内番号の ordinal とは区別) (commit 7ce2cd99、CI全緑・tests 132/132)。近複製検知の二段構え (Simhash+埋め込み) は採決待ちのため未実装のまま。
 - v0.1続き (冪等キーのASCII保証, 2026-12-08): 第1弾投入の実測で、日本語見出し由来の `sectionId` が冪等キーに入り `idempotency-key` ヘッダーで落ちる (ByteString制約) ことを確認。`buildIdem` を切り出し、非ASCII部分はsha256短縮hash (`h`+12桁) に替えてASCII保証 (ASCII部分は可読性のためそのまま) (commit 7c10723a、CI全緑・tests 135/135)。
+- v0.1続き (2粒度の類似衝突と --confirm, 2026-12-08): 第1弾writeの実測で、同節のsection粒度投入後に続くfixed粒度がAPIの類似ガード (0.85) の409 similar-activesで弾かれることを確認 (短い節はsection全文とfixed片がほぼ同一になる。idempotency replayは類似ガードの後で判定されるため再送でも409)。APIの正規 `confirm` 道を使う `--confirm` オプションを投入器へ追加 (commit 26f96734、CI全緑・tests 136/136)。
