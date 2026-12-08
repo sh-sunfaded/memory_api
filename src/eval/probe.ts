@@ -5,6 +5,7 @@ import "dotenv/config";
 import { readFile } from "node:fs/promises";
 import { eq } from "drizzle-orm";
 import { db, memories } from "../../api/[...path]";
+import { parseGoldenCsv } from "./golden-csv";
 
 // 移植前プローブ (2026-11-23, さくらコンテスト準備・M1の実測道具):
 //   任意のOpenAI互換 /embeddings エンドポイントを、DBを1ビットも変えずに試す。
@@ -28,35 +29,11 @@ import { db, memories } from "../../api/[...path]";
 
 type QRow = { q: string; expected: string }
 
-const splitCsvLine = (line: string): string[] => {
-  const out: string[] = [];
-  let cur = "";
-  let quoted = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (quoted) {
-      if (ch === '"') {
-        if (line[i + 1] === '"') { cur += '"'; i++; }
-        else quoted = false;
-      } else cur += ch;
-    } else if (ch === '"') quoted = true;
-    else if (ch === ",") { out.push(cur); cur = ""; }
-    else cur += ch;
-  }
-  out.push(cur);
-  return out.map((s) => s.trim());
-}
-
-const loadGolden = async (): Promise<QRow[]> => {
-  const raw = await readFile(new URL("../../data/golden.csv", import.meta.url), "utf8");
-  return raw.split(/\r?\n/).map((s) => s.trim())
-    .filter((s) => s !== "" && !s.startsWith("q,"))
-    .map((line) => {
-      const cols = splitCsvLine(line).filter((s) => s !== "");
-      return { q: cols[0], expected: cols[cols.length - 1] };
-    })
-    .filter((r) => r.q && r.expected);
-}
+// 2026-12-09 (0004 フェーズ3): golden.csv に tense 列が増えたので、末尾列を期待IDと
+// みなす旧読みをやめ、列名で読む共有パーサ (golden-csv.ts) を使う。
+const loadGolden = async (): Promise<QRow[]> =>
+  parseGoldenCsv(await readFile(new URL("../../data/golden.csv", import.meta.url), "utf8"))
+    .map((r) => ({ q: r.q, expected: r.expected }));
 
 // 対象エンドポイントへの1回の埋め込み呼び出し(exact 1 request)
 const probeEmbed = async (

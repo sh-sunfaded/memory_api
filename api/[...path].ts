@@ -551,7 +551,7 @@ export const similarActives = (
 // ===== memories (src/lib/memories.ts) =====
 
 export const simThreshold = (): number => {
-  return Number(process.env.SIM_THRESHOLD ?? "0.85");
+  return Number(process.env.SIM_THRESHOLD ?? CALIBRATION.sim_guard.value);
 }
 
 const snapshot = (row: MemoryRow): object => {
@@ -1112,8 +1112,43 @@ const MEMORY_TYPES = ["decision", "fact", "constraint", "preference", "todo"] as
 
 export type RankWeights = { w0: number; w_sim: number; w_type: number; w_ref: number; w_fresh: number };
 
+// ===== 較正レジストリ (0004 §8 決定8, フェーズ3 2026-12-09 askで本人確定) =====
+// 較正対象をここ1箇所に登録する。value = 実行時の値、range = 点でなく範囲で持つ
+// 較正値 (未較正の項目は探索範囲)、status = fixed (尺度の基準で較正しない) /
+// provisional (未較正の仮置き) / calibrated (golden 較正済み) / awaiting-data
+// (較正材料の実績待ち)、basis = 値の根拠。実行時の定数 (RANK_PARAMS・類似ガード)
+// はここから引く。投入器 (src/ingest) の写しは表との一致を unit テストで固定する。
+export type CalibrationItem = {
+  value: number;
+  range: [number, number];
+  status: "fixed" | "provisional" | "calibrated" | "awaiting-data";
+  basis: string;
+};
+
+export const CALIBRATION = {
+  w0: { value: 0, range: [0, 0], status: "fixed", basis: "定数項は順位に効かない (0004 §3)" },
+  w_sim: { value: 1, range: [1, 1], status: "fixed", basis: "他の重みの尺度の基準 (単一ゲート, 決定1)" },
+  w_type: { value: 0, range: [0, 0.2], status: "provisional", basis: "2026-12-09 較正 (golden 30問・格子 {0,0.05,0.1,0.2}): 有意な勝者なしで据え置き。0.2 は top-1 を最大25/30へ下げる (p=0.086, 非有意)" },
+  w_ref: { value: 0, range: [0, 0.2], status: "awaiting-data", basis: "本番に memory_ref_stats の実績が無く較正できない" },
+  w_fresh: { value: 0, range: [0, 0.2], status: "provisional", basis: "2026-12-09 較正 (golden 30問・格子 {0,0.05,0.1,0.2}): 有意な勝者なしで据え置き。時制依存の問いが少なく判別材料が薄い" },
+  sim_guard: { value: 0.85, range: [0.8, 0.9], status: "provisional", basis: "書込の類似ガード (§5.1)。モデル依存で絶対値に意味は薄い (0002 §5)" },
+  rrf_k: { value: 60, range: [10, 100], status: "provisional", basis: "RRF の標準定数 (0004 §5 決定9)。2026-12-09 較正: 互いに素な粒度表の融合では順位が k に依らず較正不能 (格子 {10,30,60,100} で全て同順)" },
+  candidates_multiplier: { value: 3, range: [2, 5], status: "provisional", basis: "粒度ごとの候補 max(limit×m, min) (2026-12-09)" },
+  candidates_min: { value: 30, range: [20, 50], status: "provisional", basis: "粒度ごとの候補 max(limit×m, min) (2026-12-09)" },
+  chunk_chars: { value: 1200, range: [800, 1600], status: "provisional", basis: "投入器の節内固定長 (仮置き, 0002 §14)" },
+  simhash_k: { value: 3, range: [2, 5], status: "provisional", basis: "Simhash の文字 k-gram (2026-12-09)" },
+  simhash_hamming: { value: 3, range: [2, 4], status: "provisional", basis: "Simhash 候補の hamming しきい値 (0004 §5 決定10)" },
+  rewrite_trigger_sim: { value: 0.55, range: [0.45, 0.65], status: "provisional", basis: "書き直しの発火: 首位類似度がこれ未満 (2026-12-09)" },
+} satisfies Record<string, CalibrationItem>;
+
 export const RANK_PARAMS = {
-  weights: { w0: 0, w_sim: 1, w_type: 0, w_ref: 0, w_fresh: 0 } as RankWeights,
+  weights: {
+    w0: CALIBRATION.w0.value,
+    w_sim: CALIBRATION.w_sim.value,
+    w_type: CALIBRATION.w_type.value,
+    w_ref: CALIBRATION.w_ref.value,
+    w_fresh: CALIBRATION.w_fresh.value,
+  } as RankWeights,
   // 減衰総和の時定数 (決定5, 案A)。memory_ref_stats の s1/s7/s30 に対応
   reflogTauDays: [1, 7, 30] as const,
   // 鮮度の時定数 (決定3, 案A)。constraint は減衰なし
@@ -1121,8 +1156,9 @@ export const RANK_PARAMS = {
   // 雑音の畳み込み窓 (決定4): 同 subject・同問いの反復はこの窓で1回
   reflogDedupMinutes: 10,
   // 粒度融合 (決定9, フェーズ2): RRF 定数 k と粒度ごとの候補件数 max(limit×3, 30)
-  rrfK: 60,
-  perGranularityCandidates: (limit: number): number => Math.max(limit * 3, 30),
+  rrfK: CALIBRATION.rrf_k.value,
+  perGranularityCandidates: (limit: number): number =>
+    Math.max(limit * CALIBRATION.candidates_multiplier.value, CALIBRATION.candidates_min.value),
 } as const;
 
 // ===== 相対時刻のクエリ時解釈 (0004 §5 決定11, フェーズ2 2026-12-09 askで本人確定) =====
@@ -1427,9 +1463,46 @@ export const bumpRefStats = async (ids: string[], subject: string, query: string
     });
 };
 
+// ===== 空振りの書き直し第一段 (0004 §8 決定19, フェーズ3 2026-12-09 askで本人確定) =====
+// 規則ベース: 正規化 (normalizeForSearch) した問いから、ひらがなの連なり (助詞・
+// 「はどうなっているか」等の疑問の定型句) と疑問の漢字語を剥がした語列で再検索し、
+// 元の結果と RRF で融合する。発火は0件か首位類似度 < rewrite_trigger_sim。
+// 本番は既定 off (QUERY_REWRITE=on で有効)。問いの側だけで、golden の期待側・索引は触らない。
+const INTERROGATIVE_KANJI = new Set(["何", "誰", "何故", "如何"]);
+
+export const rewriteQuery = (q: string): string | null => {
+  const t = normalizeForSearch(q);
+  const words = t.split(/[\u3041-\u309F\s、。,.!?「」『』()（）]+/u)
+    .filter((w) => w !== "" && !/^[\u30FC~\-_:/]+$/u.test(w) && !INTERROGATIVE_KANJI.has(w));
+  const out = words.join(" ");
+  return out === "" || out === t ? null : out;
+};
+
+export const rewriteEnabled = (): boolean => process.env.QUERY_REWRITE === "on";
+
+export const shouldRewrite = (results: ReadonlyArray<{ similarity: number }>): "empty" | "low-similarity" | null => {
+  if (results.length === 0) return "empty";
+  return results[0].similarity < CALIBRATION.rewrite_trigger_sim.value ? "low-similarity" : null;
+};
+
+/** 元の順位 a と書き直しの順位 b を RRF で融合した id 列 (同点は a→b の出現順) */
+export const fuseRewrite = (a: readonly string[], b: readonly string[], k: number): string[] => {
+  const score = new Map<string, number>();
+  const order: string[] = [];
+  const add = (ids: readonly string[]) => ids.forEach((id, i) => {
+    if (!score.has(id)) { score.set(id, 0); order.push(id); }
+    score.set(id, (score.get(id) ?? 0) + 1 / (k + i + 1));
+  });
+  add(a); add(b);
+  return order.map((id, i) => ({ id, i, s: score.get(id) ?? 0 }))
+    .sort((x, y) => (y.s - x.s) || (x.i - y.i)).map((x) => x.id);
+};
+
 // --- 検索: semantic 近傍（§5.2） ---
-export const searchMemories = async (p: SearchInput) => {
-  const { embedding: vec, model } = await embedWithRetry(queryForEmbedding(p.q));
+// 候補の取得 (埋め込み1回+粒度別の近傍) と、その順位計算の文脈。較正器は
+// これを1問1回だけ呼び、重み・RRF 定数を差し替えて手元で並べ直す (API 費用を増やさない)。
+export const searchCandidates = async (p: SearchInput, q: string = p.q) => {
+  const { embedding: vec, model } = await embedWithRetry(queryForEmbedding(q));
   const vecJson = JSON.stringify(vec);
   const conds = [
     eq(memories.status, "active"),
@@ -1479,23 +1552,53 @@ export const searchMemories = async (p: SearchInput) => {
   const seen = new Set<string>();
   const rows = lists.flat().filter((r) => (seen.has(r.id) ? false : (seen.add(r.id), true)))
     .sort((a, b) => Number(b.similarity) - Number(a.similarity));
-  // ランキング層 (0004 §3・§4): 成分の統計を引いて合成スコアで並べ、
-  // rank_profile と根拠カードを付ける。鮮度・reflog・相対時刻の基準時は
-  // as_of (監査再現) か現在 (決定11: 基準時の明示注入)。
+  // 鮮度・reflog・相対時刻の基準時は as_of (監査再現) か現在 (決定11: 基準時の明示注入)
   const now = p.as_of ? new Date(p.as_of) : new Date();
-  const basetime = now.toISOString();
-  const relativeTime = resolveRelativeTimes(p.q, now);
   const [counts, stats] = await Promise.all([typeCountsIn(p.scope), refStatsFor(rows.map((r) => r.id))]);
-  const ranked = rankCandidates(
-    rows.map((r) => ({ ...r, sim: Number(r.similarity), refStats: stats.get(r.id) ?? null })),
-    { now, intent: temporalIntent(p.q), typeWeights: typeWeights(counts) },
-    RANK_PARAMS.weights,
-    { rrfK: RANK_PARAMS.rrfK },
-  ).slice(0, p.limit);
+  return {
+    model,
+    now,
+    cands: rows.map((r) => ({ ...r, sim: Number(r.similarity), refStats: stats.get(r.id) ?? null })),
+    // 時制意図は元の問いから取る (書き直しは語列なので時制の手がかりを落とす)
+    ctx: { now, intent: temporalIntent(p.q), typeWeights: typeWeights(counts) },
+  };
+};
+
+export type SearchOptions = {
+  // 評価器だけが使う内部引数 (API と env には出さない): 構成の差し替え
+  weights?: RankWeights;
+  rrfK?: number;
+  // 書き直し: "auto" = 発火条件で判定 (既定は QUERY_REWRITE)、"force" = 必ず書き直す、false = しない
+  rewrite?: "auto" | "force" | false;
+};
+
+export const searchMemories = async (p: SearchInput, opts: SearchOptions = {}) => {
+  const weights = opts.weights ?? RANK_PARAMS.weights;
+  const rrfK = opts.rrfK ?? RANK_PARAMS.rrfK;
+  const mode = opts.rewrite ?? (rewriteEnabled() ? "auto" : false);
+  const first = await searchCandidates(p);
+  // ランキング層 (0004 §3・§4): 合成スコアで並べ、rank_profile と根拠カードを付ける
+  let ranked: Array<(typeof first.cands)[number] & { profile: RankProfile & { rewrite?: { fused: true; q: string } } }> =
+    rankCandidates(first.cands, first.ctx, weights, { rrfK }).slice(0, p.limit);
+  const reason = mode === "force" ? "forced" : mode === "auto" ? shouldRewrite(ranked) : null;
+  const rq = reason ? rewriteQuery(p.q) : null;
+  if (rq) {
+    const second = await searchCandidates(p, rq);
+    const ranked2 = rankCandidates(second.cands, first.ctx, weights, { rrfK }).slice(0, p.limit);
+    const byId = new Map([...ranked2, ...ranked].map((r) => [r.id, r]));
+    ranked = fuseRewrite(ranked.map((r) => r.id), ranked2.map((r) => r.id), rrfK).slice(0, p.limit)
+      .map((id) => {
+        const r = byId.get(id)!;
+        return { ...r, profile: { ...r.profile, rewrite: { fused: true as const, q: rq } } };
+      });
+  }
+  const basetime = first.now.toISOString();
+  const relativeTime = resolveRelativeTimes(p.q, first.now);
   return {
     matched_by: ["semantic"] as string[],
-    model,
-    rank: { weights: RANK_PARAMS.weights, basis: "composite-v1+rrf", rrf_k: RANK_PARAMS.rrfK },
+    model: first.model,
+    rank: { weights, basis: "composite-v1+rrf", rrf_k: rrfK },
+    rewrite: { enabled: mode !== false, triggered: rq !== null, reason: rq ? reason : null, q: rq },
     basetime,
     relative_time: relativeTime,
     results: ranked.map((r) => ({
@@ -1522,7 +1625,7 @@ export const searchMemories = async (p: SearchInput) => {
       },
     })),
   };
-}
+};
 
 // --- 前提の要約（GET /memory/context, §5.2） ---
 export const buildContext = async (scope: { type: string; id: string }, maxItems: number) => {

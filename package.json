@@ -16,6 +16,7 @@
     "db:dump": "tsx src/db/dump.ts",
     "eval": "tsx src/eval/golden.ts",
     "eval:json": "tsx src/eval/golden.ts --json",
+    "calibrate": "tsx src/eval/calibrate.ts",
     "simdistr": "tsx src/eval/simdistr.ts",
     "probe": "tsx src/eval/probe.ts",
     "mcp": "tsx src/mcp/export.ts",

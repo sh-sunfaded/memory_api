@@ -3,7 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import "dotenv/config";
 import { readFile } from "node:fs/promises";
-import { parseBody, SearchMemory, searchMemories } from "../../api/[...path]";
+import { parseBody, SearchMemory, searchMemories, shouldRewrite } from "../../api/[...path]";
+import { GOLDEN_SCOPE, parseGoldenCsv } from "./golden-csv";
+import type { GoldenRow, Tense } from "./golden-csv";
+import { TOP_K } from "./paired";
 
 // golden評価 v2.2 (2026-11-23, さくらコンテスト準備):
 //   - CSV は2形式を取る。旧: q,expected_id / 新: q,scope,expected_id (scopeは"type:id")
@@ -19,58 +22,12 @@ import { parseBody, SearchMemory, searchMemories } from "../../api/[...path]";
 //   golden eval が実行不能になっていた (node 実機再現で確定)。1行追加のみ。
 const GATE_TOP1 = 0.7;
 const GATE_TOP3 = 0.9;
-const GOLDEN_SCOPE = { type: "project", id: "memory_api" } as const;
-
-type GoldenRow = { q: string; scope: { type: string; id: string }; expected: string }
-
-// 引用符を含む最小CSV行パーサ(golden.csvの""対応)
-const splitCsvLine = (line: string): string[] => {
-  const out: string[] = [];
-  let cur = "";
-  let quoted = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (quoted) {
-      if (ch === '"') {
-        if (line[i + 1] === '"') { cur += '"'; i++; }
-        else quoted = false;
-      } else cur += ch;
-    } else if (ch === '"') quoted = true;
-    else if (ch === ",") { out.push(cur); cur = ""; }
-    else cur += ch;
-  }
-  out.push(cur);
-  return out.map((s) => s.trim());
-}
-
-const parseScope = (s: string): { type: string; id: string } | null => {
-  // "project:rinka" 形式。不一致なら null (= GOLDEN_SCOPE にfallback)
-  const m = s.match(/^(project|user):([^\s:]+)$/);
-  return m ? { type: m[1], id: m[2] } : null;
-}
-
-const loadGolden = async (): Promise<GoldenRow[]> => {
-  const raw = await readFile(new URL("../../data/golden.csv", import.meta.url), "utf8");
-  const lines = raw.split(/\r?\n/).map((s) => s.trim()).filter((s) => s !== "");
-  if (lines.length === 0) throw new Error("golden.csv が空");
-
-  const header = splitCsvLine(lines[0]).map((s) => s.toLowerCase());
-  const hasScope = header.length >= 3 && header.some((h) => h.startsWith("scope"));
-
-  const rows: GoldenRow[] = [];
-  for (const line of lines.slice(1)) {
-    const cols = splitCsvLine(line).filter((s) => s !== "");
-    if (cols.length === 0) continue;
-    if (hasScope) {
-      if (cols.length < 3) { console.error("skip (3列必要): " + line); continue; }
-      rows.push({ q: cols[0], scope: parseScope(cols[1]) ?? GOLDEN_SCOPE, expected: cols[cols.length - 1] });
-    } else {
-      if (cols.length < 2) { console.error("skip (2列必要): " + line); continue; }
-      rows.push({ q: cols[0], scope: GOLDEN_SCOPE, expected: cols[cols.length - 1] });
-    }
-  }
-  return rows;
-}
+// v3 (2026-12-09, 0004 フェーズ3): CSV は列名で読む (golden-csv.ts)。tense 列 (時制ラベル) を
+// 読み、時制別の内訳・空振り率 (top-1/top-3)・書き直し第一段の救済率を report に載せる。
+// 検索は top-10 まで取り順位を記録する (top-1/top-3 の判定式は不変)。終わりに明示的に終了する
+// (DB プールが開いたままでプロセスが終わらなかった)。
+const loadGolden = async (): Promise<GoldenRow[]> =>
+  parseGoldenCsv(await readFile(new URL("../../data/golden.csv", import.meta.url), "utf8"));
 
 const percentile = (sorted: number[], p: number): number => {
   if (sorted.length === 0) return 0;
@@ -100,11 +57,15 @@ const main = async () => {
   let top1 = 0, top3 = 0;
   const misses: string[] = [];
   const latencies: number[] = [];
-  const perQuery: Array<{ q: string; hit: boolean; top3_hit: boolean; ms: number }> = [];
+  type PerQuery = {
+    q: string; tense: Tense | null; hit: boolean; top3_hit: boolean; rank: number | null; ms: number;
+    rewrite_trigger: string | null; rewrite_rank: number | null;
+  };
+  const perQuery: PerQuery[] = [];
 
   for (const row of rows) {
     const scope = validScope(row.scope) ? { type: "project", id: row.scope.id.trim() } : GOLDEN_SCOPE;
-    const parsed = parseBody(SearchMemory)({ scope, q: row.q, limit: 3 });
+    const parsed = parseBody(SearchMemory)({ scope, q: row.q, limit: TOP_K });
     if (!parsed.success) {
       console.error("invalid query: " + row.q
         + "\n  issues: " + JSON.stringify(parsed.error.issues));
@@ -115,12 +76,25 @@ const main = async () => {
     const ms = performance.now() - t0;
     latencies.push(ms);
     const ids = res.results.map((r) => r.id);
-    const hit = ids[0] === row.expected;
-    const hit3 = ids.includes(row.expected);
+    const idx = ids.indexOf(row.expected);
+    const rank = idx < 0 ? null : idx + 1;
+    const hit = rank === 1;
+    const hit3 = rank !== null && rank <= 3;
     if (hit) top1++;
     if (hit3) top3++;
     else misses.push(row.q + " -> got: " + (ids[0] ?? "(none)"));
-    perQuery.push({ q: row.q, hit, top3_hit: hit3, ms: Math.round(ms) });
+    // 書き直し第一段 (決定19): 発火条件の判定と、空振り (top-1 外) を書き直した時の順位
+    const trigger = shouldRewrite(res.results);
+    let rewriteRank: number | null = null;
+    if (!hit || trigger !== null) {
+      const rw = await searchMemories(parsed.data, { rewrite: "force" });
+      const j = rw.results.map((r) => r.id).indexOf(row.expected);
+      rewriteRank = rw.rewrite.triggered ? (j < 0 ? null : j + 1) : rank;
+    }
+    perQuery.push({
+      q: row.q, tense: row.tense, hit, top3_hit: hit3, rank, ms: Math.round(ms),
+      rewrite_trigger: trigger, rewrite_rank: rewriteRank,
+    });
   }
 
   if (latencies.length === 0) {
@@ -143,8 +117,31 @@ const main = async () => {
       p95: Math.round(percentile(sortedLat, 95)),
       max: Math.round(sortedLat[sortedLat.length - 1] ?? 0),
     },
-    embedding_requests: rows.length, // 検索1件 = 埋め込み1リクエスト(予算表の種)
+    embedding_requests: rows.length, // 検索1件 = 埋め込み1リクエスト(予算表の種。書き直しの追加分は除く)
     misses,
+    by_tense: Object.fromEntries((["current", "past", "ever"] as const).map((t) => {
+      const qs = perQuery.filter((x) => x.tense === t);
+      return [t, { n: qs.length, top1: qs.filter((x) => x.hit).length, top3: qs.filter((x) => x.top3_hit).length }];
+    })),
+    // 空振りの選択的救済 (決定19): 空振り率と、空振りを書き直し第一段で救えた割合
+    rescue: (() => {
+      const miss1 = perQuery.filter((x) => !x.hit), miss3 = perQuery.filter((x) => !x.top3_hit);
+      const ok1 = miss1.filter((x) => x.rewrite_rank === 1).length;
+      const ok3 = miss3.filter((x) => x.rewrite_rank !== null && x.rewrite_rank <= 3).length;
+      // QUERY_REWRITE=on だった場合 (発火した問いだけ書き直し結果に置き換わる) の成績
+      const autoRank = (x: PerQuery) => (x.rewrite_trigger !== null ? x.rewrite_rank : x.rank);
+      return {
+        miss_rate_top1: Number((miss1.length / rows.length).toFixed(3)),
+        miss_rate_top3: Number((miss3.length / rows.length).toFixed(3)),
+        rescued_top1: ok1 + "/" + miss1.length,
+        rescued_top3: ok3 + "/" + miss3.length,
+        triggered: perQuery.filter((x) => x.rewrite_trigger !== null).length,
+        auto_on: {
+          top1: perQuery.filter((x) => autoRank(x) === 1).length,
+          top3: perQuery.filter((x) => { const r = autoRank(x); return r !== null && r <= 3; }).length,
+        },
+      };
+    })(),
     per_query: perQuery,
   };
 
@@ -153,6 +150,8 @@ const main = async () => {
   console.log("top-3:", top3 + "/" + rows.length, "=", top3Rate.toFixed(2));
   console.log("latency(ms) p50:", report.latency_ms.p50, "p95:", report.latency_ms.p95, "max:", report.latency_ms.max);
   if (misses.length > 0) console.log("misses:\n  " + misses.join("\n  "));
+  console.log("by tense:", JSON.stringify(report.by_tense));
+  console.log("rescue:", JSON.stringify(report.rescue));
 
   // L4 (第1報, 2026-11-24): README「30件以上でゲート判定」との食い違いを解消。
   // ADR-0001 のとおりゲートは30件体制から効く (10件の暫定敷居は廃止)。
@@ -176,4 +175,4 @@ const main = async () => {
     console.log("report written: report/golden-" + stamp + ".json");
   }
 }
-main();
+main().then(() => process.exit(0), (e) => { console.error(e); process.exit(1); });
