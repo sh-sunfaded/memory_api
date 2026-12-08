@@ -65,10 +65,12 @@ A(m, q) = w0
 - **減衰総和 (決定5)**: `reflogStrength` と `freshness` の集計は複数時定数 `τ1..τK` (初期案は K=3 程度) の要約 `S_τ = Σ_e w(e) * exp(-Δt_e / τ)` を各時定数について保持し、イベント追加時に増分更新 (書き込み時 O(1)、バッチ再計算しない)。単一時定数にしない。
 - **ノイズ項**: ACT-R骨格の確率的ノイズ (0002 §5) は初版では入れない (順位の再現性が検収の邪魔になるため)。活性化のランダム成分は必要になった時点で別途採決する。
 - **初期値**: `w_*` は全て均一 (乙案の「重み均一固定」出発を踏襲) とし、golden較正 (§8) で当てる。較正できない部品を先に積まない (ADR-0013の教訓)。
+- **フェーズ1の実装 (2026-12-09)**: 着手時に本書に数値の無かった5点をaskで本人確定 (全て推奨案)。(1) 重みは挙動不変 = `w_sim=1`・他0 (成分は全て計算して露出、順位は現行の類似度降順と一致。0002 §4の乙案の定義に揃えた)。(2) `reflog` は補助表 `memory_ref_stats` を新設 (記憶ごとに `s1`/`s7`/`s30` と最終イベント時刻を保持、`/memory/search` と工具で返したidを1文のupsertで増分更新、同じsubject・同じ問いの10分以内の反復は畳む、訂正 (correct) で0に戻す。eval の直接呼び出しは書かない)。成分値は各時定数の `S/(1+S)` の平均。(3) 時定数は案A: reflog τ=1・7・30日、鮮度 τ=90日 (既定)・14日 (問いに「最新/現在/今」)・todo 14日・constraint 減衰なし、Δt = 基準時 − `updated_at` (基準時は `as_of` があればそれ)。(4) 型重みは `tw(t) = −log p(t) / max −log p` (scope内activeの型比率、+1平滑化)。(5) 候補取得のtop-kは `limit` のまま (挙動不変のため)。補助表が未作成の環境では読み・更新・弱化を握り潰して検索を落とさない。
 
 ## 4. 提供層 (会議決定6〜7)
 
 - **`rank_profile` (決定6)**: 検索応答の各成果物に順位計算の内訳を付け、RESTと工具4本の両面に露出する。形式は `profile: { sim, type, reflog, freshness, granularityRanks, activation }`。「順位の根拠」を根拠カードの1項目とし、説明は問い依存 (どの成分がこの問いで効いたか) とする。静的な定数表の掲示であってはならない。
+- **フェーズ1の露出形 (2026-12-09)**: 検索応答の各結果に `profile: { sim, type, reflog, freshness, granularityRanks, activation, reflog_sums, explain }` と `card: { citation, source, rank_basis }` を付け、応答の冠に `rank: { weights, basis: "composite-v1" }` を置く。`explain` は問い依存 (`dominant` = この問いで最大寄与の成分、`gap_to_next`/`gap_driver` = 次点との差とその主因、`intent`、`freshness_tau_days`)。`granularityRanks` は合成順位の中での粒度別順位。工具 `memory_search` はRESTへ転送するので同じ形が見える。カードは構造判定のみ (askで本人確定): `citation = { status: quoted | ref-only | none, support: "unverified", items }`、`source = { refs: [{ ref, kind: knowledge | doi | url | other, restorable }], unique }` (`unique` は復元可能な異なるrefがちょうど1本)。`knowledge://` は `@版#節` 付きで復元可。
 - **根拠の構造化カード (決定7)**: 各記憶の根拠カードは「引用の妥当性」(`evidence` が主張を支持するか) と「源の一意復元」(`knowledge://` URI・DOI・URLで一意に源へ戻れるか) を分けて持つ。検証可能性を圧縮の制約にする: 派生コピー (memory側本文) の圧縮・統合は一意復元を壊さない範囲でのみ行う。版リンク3点組 (仕様会議第2回)・系譜模型と接続する。
 
 ## 5. 索引と投入・クエリ処理 (会議決定9〜12)
@@ -109,3 +111,4 @@ A(m, q) = w0
 ## 10. 変更履歴
 
 - v0.1 (2026-12-08): 仕様会議第3回の採決19件 (全て文献案) の確定を受けて初版。会議記録: 5巡19票、askで本人確定、未決0 (19論点内)・実測待ち4点は§2のとおり。
+- v0.2 (2026-12-09): フェーズ1 (ランキング層) 実装。§3・§4へ実装時の確定5点と露出形を追記。重み挙動不変のため golden 30問は top-1 28/30・top-3 30/30・GATE PASS (基線と同値、`npm run eval`)。unit 34→55・全体 136→161 tests (ローカルの使い捨てPostgres+pgvectorで全緑)。本番DBへの `memory_ref_stats` 作成 (`db:push`) は本人の作業として残す (未作成でも検索は reflog=0 で動く)。

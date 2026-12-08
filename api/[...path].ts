@@ -34,7 +34,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { and, desc, eq, gte, inArray, isNotNull, lt, lte, sql } from "drizzle-orm";
 import {
-  customType, index, integer, jsonb, pgEnum, pgTable, primaryKey, text, timestamp, uuid,
+  customType, doublePrecision, index, integer, jsonb, pgEnum, pgTable, primaryKey, text, timestamp, uuid,
 } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { createMiddleware } from "hono/factory";
@@ -134,10 +134,25 @@ export const referenceLogs = pgTable("reference_logs", {
   createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
 });
 
+// reflog の統計量 (0004 §3 決定4・5, フェーズ1 2026-12-09 askで本人確定):
+// 補助表の新設 (既存表は無変更)。記憶ごとに複数時定数 (τ=1/7/30日) の減衰総和
+// S_τ を最終イベント時刻の時点で保持し、検索で返した時に増分更新する
+// (書込 O(1)、バッチ再計算しない)。生ログは順位計算に使わない。
+// 雑音の畳み込み: 同じ subject・同じ問い (hash) の10分以内の反復は1回に数える。
+export const memoryRefStats = pgTable("memory_ref_stats", {
+  memoryId: uuid("memory_id").primaryKey(),
+  s1: doublePrecision("s1").notNull(),
+  s7: doublePrecision("s7").notNull(),
+  s30: doublePrecision("s30").notNull(),
+  lastEventAt: timestamp("last_event_at", { withTimezone: true, mode: "date" }).notNull(),
+  lastSubject: text("last_subject").notNull(),
+  lastQueryHash: text("last_query_hash").notNull(),
+});
+
 export type MemoryRow = typeof memories.$inferSelect;
 export type ApiTokenRow = typeof apiTokens.$inferSelect;
 
-const schema = { memories, memoryRevisions, apiTokens, idempotencyKeys, ratelimits, referenceLogs };
+const schema = { memories, memoryRevisions, apiTokens, idempotencyKeys, ratelimits, referenceLogs, memoryRefStats };
 
 // ===== db lazy client (src/db/index.ts) =====
 
@@ -859,6 +874,14 @@ export const correctMemory = async (
       revision: rev,
       updatedAt: now,
     }).where(eq(memories.id, id)).returning();
+    // reflog の条件付き強化 (0004 §3 決定4) の弱化側: 訂正された記憶は参照実績を
+    // 0 に戻す (旧内容への参照を新内容の強化に数えない)。補助表が未作成の環境で
+    // tx を中断させないよう SAVEPOINT で囲み、失敗は握り潰す。
+    try {
+      await tx.transaction(async (sp) => {
+        await sp.delete(memoryRefStats).where(eq(memoryRefStats.memoryId, id));
+      });
+    } catch { /* memory_ref_stats 未作成: 弱化は無し */ }
     return row;
   });
 }
@@ -1066,6 +1089,264 @@ export const normalizeQuery = (q: string): string => {
 const queryForEmbedding = (q: string): string =>
   process.env.QUERY_NORMALIZE === "on" ? normalizeQuery(q) : q;
 
+// ===== ランキング層: 合成スコア (0004 §3・§4, フェーズ1) =====
+// A(m,q) = w0 + w_sim·cos(q,m) + w_type·tw(type) + w_ref·reflog(m) + w_fresh·freshness(m,q)
+// フェーズ1 (2026-12-09 askで本人確定): 成分は全て計算して rank_profile に露出
+// するが、重みは挙動不変 (w_sim=1・他0) に固定し順位は現行の類似度降順と
+// 一致させる。重み・時定数の較正はフェーズ3 (0004 §8 較正レジストリ) で行う。
+// 候補取得の top-k は limit のまま (挙動不変のため拡げない)。ノイズ項は入れない。
+const MEMORY_TYPES = ["decision", "fact", "constraint", "preference", "todo"] as const;
+
+export type RankWeights = { w0: number; w_sim: number; w_type: number; w_ref: number; w_fresh: number };
+
+export const RANK_PARAMS = {
+  weights: { w0: 0, w_sim: 1, w_type: 0, w_ref: 0, w_fresh: 0 } as RankWeights,
+  // 減衰総和の時定数 (決定5, 案A)。memory_ref_stats の s1/s7/s30 に対応
+  reflogTauDays: [1, 7, 30] as const,
+  // 鮮度の時定数 (決定3, 案A)。constraint は減衰なし
+  freshTauDays: { default: 90, current: 14, todo: 14 },
+  // 雑音の畳み込み窓 (決定4): 同 subject・同問いの反復はこの窓で1回
+  reflogDedupMinutes: 10,
+} as const;
+
+// 型重み (決定2): 自己情報量/最大。p(t) は scope 内 active の型比率 (+1平滑化)
+export const typeWeights = (counts: Partial<Record<string, number>>): Record<string, number> => {
+  const n = MEMORY_TYPES.reduce((a, t) => a + (counts[t] ?? 0), 0);
+  const info = MEMORY_TYPES.map((t) => -Math.log(((counts[t] ?? 0) + 1) / (n + MEMORY_TYPES.length)));
+  const max = Math.max(...info);
+  const out: Record<string, number> = {};
+  MEMORY_TYPES.forEach((t, i) => { out[t] = max > 0 ? info[i] / max : 1; });
+  return out;
+};
+
+// 時制意図 (決定3)。フェーズ1は「最新/現在/今」の有無だけを見る
+export type TemporalIntent = "current" | "none";
+export const temporalIntent = (q: string): TemporalIntent =>
+  /最新|現在|今|latest|current/i.test(q) ? "current" : "none";
+
+export const freshnessTauDays = (type: string, intent: TemporalIntent): number => {
+  if (type === "constraint") return Infinity;
+  if (type === "todo") return RANK_PARAMS.freshTauDays.todo;
+  return intent === "current" ? RANK_PARAMS.freshTauDays.current : RANK_PARAMS.freshTauDays.default;
+};
+
+export const freshness = (updatedAt: Date, now: Date, tauDays: number): number => {
+  if (!Number.isFinite(tauDays)) return 1;
+  const dtDays = Math.max(0, (now.getTime() - updatedAt.getTime()) / 86400_000);
+  return Math.exp(-dtDays / tauDays);
+};
+
+export type RefStats = { s1: number; s7: number; s30: number; lastEventAt: Date };
+
+// reflog 強度 (決定4・5): 保持した S_τ を最終イベントから読み時点まで減衰させ、
+// 各時定数の S/(1+S) (値域[0,1)) を平均した要約を成分値とする。
+export const reflogStrength = (stats: RefStats | null, now: Date): { value: number; sums: number[] } => {
+  if (!stats) return { value: 0, sums: [0, 0, 0] };
+  const dtDays = Math.max(0, (now.getTime() - stats.lastEventAt.getTime()) / 86400_000);
+  const raw = [stats.s1, stats.s7, stats.s30];
+  const sums = RANK_PARAMS.reflogTauDays.map((tau, i) => raw[i] * Math.exp(-dtDays / tau));
+  const value = sums.reduce((a, s) => a + s / (1 + s), 0) / sums.length;
+  return { value, sums };
+};
+
+export type RankComponents = { sim: number; type: number; reflog: number; freshness: number };
+export type RankContributions = RankComponents & { w0: number };
+
+export const composeActivation = (
+  x: RankComponents,
+  w: RankWeights,
+): { activation: number; contributions: RankContributions } => {
+  const contributions: RankContributions = {
+    w0: w.w0,
+    sim: w.w_sim * x.sim,
+    type: w.w_type * x.type,
+    reflog: w.w_ref * x.reflog,
+    freshness: w.w_fresh * x.freshness,
+  };
+  const activation = contributions.w0 + contributions.sim + contributions.type
+    + contributions.reflog + contributions.freshness;
+  return { activation, contributions };
+};
+
+export const granularityOf = (tags: readonly string[]): string | null => {
+  const g = tags.find((t) => t.startsWith("granularity:"));
+  return g ? g.slice("granularity:".length) : null;
+};
+
+// 根拠の構造化カード (決定7): 引用の妥当性と源の一意復元を分けて持つ。
+// フェーズ1は構造判定のみ (支持の意味判定は行わず unverified と明記)。
+export type RefKind = "knowledge" | "doi" | "url" | "other";
+export const classifyRef = (ref: string): { kind: RefKind; restorable: boolean } => {
+  const s = ref.trim();
+  if (s.startsWith("knowledge://")) {
+    return { kind: "knowledge", restorable: /^knowledge:\/\/[^/@#\s]+\/[^@#\s]+@[^#\s]+#\S+$/u.test(s) };
+  }
+  if (/^10\.\d{4,9}\/\S+$/u.test(s) || /^https?:\/\/(dx\.)?doi\.org\/10\.\d{4,9}\/\S+$/iu.test(s)) {
+    return { kind: "doi", restorable: true };
+  }
+  if (/^https?:\/\//iu.test(s)) {
+    try { new URL(s); return { kind: "url", restorable: true }; } catch { return { kind: "url", restorable: false }; }
+  }
+  return { kind: "other", restorable: false };
+};
+
+export type EvidenceCard = {
+  citation: { status: "quoted" | "ref-only" | "none"; support: "unverified"; items: number };
+  source: { refs: Array<{ ref: string; kind: RefKind; restorable: boolean }>; unique: boolean };
+};
+
+export const evidenceCard = (evidence: readonly EvidenceItem[]): EvidenceCard => {
+  const status = evidence.length === 0 ? "none"
+    : evidence.some((e) => typeof e.quote === "string" && e.quote.trim() !== "") ? "quoted" : "ref-only";
+  const seen = new Set<string>();
+  const refs: EvidenceCard["source"]["refs"] = [];
+  for (const e of evidence) {
+    if (seen.has(e.ref)) continue;
+    seen.add(e.ref);
+    refs.push({ ref: e.ref, ...classifyRef(e.ref) });
+  }
+  return {
+    citation: { status, support: "unverified", items: evidence.length },
+    source: { refs, unique: refs.filter((r) => r.restorable).length === 1 },
+  };
+};
+
+export type RankCandidate = {
+  id: string;
+  type: string;
+  sim: number;
+  updatedAt: Date;
+  tags: readonly string[];
+  refStats: RefStats | null;
+};
+
+export type RankExplain = {
+  dominant: keyof RankComponents;
+  contributions: RankContributions;
+  gap_to_next: number | null;
+  gap_driver: keyof RankComponents | null;
+  intent: TemporalIntent;
+  freshness_tau_days: number | null;
+};
+
+export type RankProfile = RankComponents & {
+  granularityRanks: Record<string, number>;
+  activation: number;
+  reflog_sums: number[];
+  explain: RankExplain;
+};
+
+const COMPONENT_KEYS = ["sim", "type", "reflog", "freshness"] as const;
+
+// 候補 (類似度降順で渡す) に合成スコアを付けて並べ替える。同点は入力順 (安定)。
+// 説明は問い依存: この問いで最も寄与した成分と、次点との差を作った成分を名指す。
+export const rankCandidates = <C extends RankCandidate>(
+  cands: readonly C[],
+  ctx: { now: Date; intent: TemporalIntent; typeWeights: Record<string, number> },
+  weights: RankWeights = RANK_PARAMS.weights,
+): Array<C & { profile: RankProfile }> => {
+  const scored = cands.map((c, i) => {
+    const tau = freshnessTauDays(c.type, ctx.intent);
+    const ref = reflogStrength(c.refStats, ctx.now);
+    const x: RankComponents = {
+      sim: c.sim,
+      type: ctx.typeWeights[c.type] ?? 0,
+      reflog: ref.value,
+      freshness: freshness(c.updatedAt, ctx.now, tau),
+    };
+    return { c, i, x, tau, sums: ref.sums, ...composeActivation(x, weights) };
+  });
+  scored.sort((a, b) => (b.activation - a.activation) || (a.i - b.i));
+  const gRank: Record<string, number> = {};
+  return scored.map((s, k) => {
+    const next = scored[k + 1];
+    const g = granularityOf(s.c.tags);
+    const granularityRanks: Record<string, number> = {};
+    if (g) { gRank[g] = (gRank[g] ?? 0) + 1; granularityRanks[g] = gRank[g]; }
+    const dominant = COMPONENT_KEYS.reduce((best, key) =>
+      Math.abs(s.contributions[key]) > Math.abs(s.contributions[best]) ? key : best, "sim" as keyof RankComponents);
+    let gapDriver: keyof RankComponents | null = null;
+    if (next) {
+      let bestDiff = 0;
+      for (const key of COMPONENT_KEYS) {
+        const d = s.contributions[key] - next.contributions[key];
+        if (d > bestDiff) { bestDiff = d; gapDriver = key; }
+      }
+    }
+    return {
+      ...s.c,
+      profile: {
+        ...s.x,
+        granularityRanks,
+        activation: s.activation,
+        reflog_sums: s.sums,
+        explain: {
+          dominant,
+          contributions: s.contributions,
+          gap_to_next: next ? s.activation - next.activation : null,
+          gap_driver: gapDriver,
+          intent: ctx.intent,
+          freshness_tau_days: Number.isFinite(s.tau) ? s.tau : null,
+        },
+      },
+    };
+  });
+};
+
+// scope 内 active の型別件数 (型重みの統計)
+const typeCountsIn = async (scope: { type: string; id: string }): Promise<Record<string, number>> => {
+  const rows = await db.select({ type: memories.type, n: sql<number>`count(*)::int` }).from(memories)
+    .where(and(eq(memories.status, "active"), eq(memories.scopeType, scope.type), eq(memories.scopeId, scope.id)))
+    .groupBy(memories.type);
+  const out: Record<string, number> = {};
+  for (const r of rows) out[r.type] = Number(r.n);
+  return out;
+};
+
+// 補助表が未作成の環境 (db:push 前の本番等) でも検索を落とさない: 読めなければ統計なし
+const refStatsFor = async (ids: string[]): Promise<Map<string, RefStats>> => {
+  const out = new Map<string, RefStats>();
+  if (ids.length === 0) return out;
+  try {
+    const rows = await db.select().from(memoryRefStats).where(inArray(memoryRefStats.memoryId, ids));
+    for (const r of rows) out.set(r.memoryId, { s1: r.s1, s7: r.s7, s30: r.s30, lastEventAt: r.lastEventAt });
+  } catch (e) {
+    console.error("memory_ref_stats read skipped:", e instanceof Error ? e.message : e);
+  }
+  return out;
+};
+
+// reflog の増分更新 (決定4・5)。S_τ ← S_τ·exp(-Δt/τ) + 1 を1文の upsert で行う。
+// 同じ subject・同じ問いの窓内反復は畳む (値も最終時刻も動かさない)。
+export const bumpRefStats = async (ids: string[], subject: string, query: string, now: Date = new Date()): Promise<void> => {
+  if (ids.length === 0) return;
+  const qh = createHash("sha256").update(query).digest("hex");
+  const [t1, t7, t30] = RANK_PARAMS.reflogTauDays;
+  const dt = sql`(extract(epoch from (excluded.last_event_at - memory_ref_stats.last_event_at)) / 86400.0)`;
+  const dup = sql`(memory_ref_stats.last_subject = excluded.last_subject
+    AND memory_ref_stats.last_query_hash = excluded.last_query_hash
+    AND excluded.last_event_at - memory_ref_stats.last_event_at
+        < make_interval(mins => ${RANK_PARAMS.reflogDedupMinutes}))`;
+  const bump = (col: string, tau: number) =>
+    sql`CASE WHEN ${dup} THEN ${sql.raw("memory_ref_stats." + col)}
+      ELSE ${sql.raw("memory_ref_stats." + col)} * exp(-greatest(${dt}, 0) / ${tau}) + 1 END`;
+  await db.insert(memoryRefStats)
+    .values([...new Set(ids)].map((memoryId) => ({
+      memoryId, s1: 1, s7: 1, s30: 1, lastEventAt: now, lastSubject: subject, lastQueryHash: qh,
+    })))
+    .onConflictDoUpdate({
+      target: memoryRefStats.memoryId,
+      set: {
+        s1: bump("s1", t1),
+        s7: bump("s7", t7),
+        s30: bump("s30", t30),
+        lastEventAt: sql`CASE WHEN ${dup} THEN memory_ref_stats.last_event_at ELSE excluded.last_event_at END`,
+        lastSubject: sql`excluded.last_subject`,
+        lastQueryHash: sql`excluded.last_query_hash`,
+      },
+    });
+};
+
 // --- 検索: semantic 近傍（§5.2） ---
 export const searchMemories = async (p: SearchInput) => {
   const { embedding: vec, model } = await embedWithRetry(queryForEmbedding(p.q));
@@ -1092,15 +1373,26 @@ export const searchMemories = async (p: SearchInput) => {
     trust: memories.trust,
     supersedes: memories.supersedes,
     validFrom: memories.validFrom,
+    updatedAt: memories.updatedAt,
+    tags: memories.tags,
     similarity: sql<number>`1 - (embedding <=> ${vecJson}::vector)`,
   }).from(memories)
     .where(and(...conds))
     .orderBy(sql`embedding <=> ${vecJson}::vector`)
     .limit(p.limit));
+  // ランキング層 (0004 §3・§4): 成分の統計を引いて合成スコアで並べ、
+  // rank_profile と根拠カードを付ける。鮮度・reflog の基準時は as_of (監査再現) か現在。
+  const now = p.as_of ? new Date(p.as_of) : new Date();
+  const [counts, stats] = await Promise.all([typeCountsIn(p.scope), refStatsFor(rows.map((r) => r.id))]);
+  const ranked = rankCandidates(
+    rows.map((r) => ({ ...r, sim: Number(r.similarity), refStats: stats.get(r.id) ?? null })),
+    { now, intent: temporalIntent(p.q), typeWeights: typeWeights(counts) },
+  );
   return {
     matched_by: ["semantic"] as string[],
     model,
-    results: rows.map((r) => ({
+    rank: { weights: RANK_PARAMS.weights, basis: "composite-v1" },
+    results: ranked.map((r) => ({
       id: r.id,
       type: r.type,
       title: r.title,
@@ -1111,6 +1403,8 @@ export const searchMemories = async (p: SearchInput) => {
       supersedes: r.supersedes,
       valid_from: r.validFrom.toISOString(),
       similarity: Number(r.similarity),
+      profile: r.profile,
+      card: { ...evidenceCard(r.evidence), rank_basis: r.profile.explain },
     })),
   };
 }
@@ -1665,6 +1959,11 @@ app.post("/memory/search", requireRead, async (c) => {
   if (!parsed.success) return problem(c, 400, "validation", parsed.error.issues);
   const result = await searchMemories(parsed.data);
   reflog(c, "search", token.name, parsed.data.scope.type, parsed.data.scope.id, parsed.data.q, result.results.length);
+  // reflog の統計量 (0004 §3 決定4・5): 返した id を増分更新。応答は待たせない。
+  // 補助表が未作成の環境でも検索は落とさない (握り潰してログだけ残す)。
+  const bumped = bumpRefStats(result.results.map((r) => r.id), token.name, parsed.data.q)
+    .catch((e) => { console.error("memory_ref_stats bump skipped:", e instanceof Error ? e.message : e); });
+  try { c.executionCtx.waitUntil(bumped); } catch { /* vercel dev 外では握り潰す */ }
   return c.json(result);
 });
 

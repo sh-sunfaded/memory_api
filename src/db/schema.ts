@@ -20,6 +20,7 @@ export {
   apiTokens,
   idempotencyKeys,
   memories,
+  memoryRefStats,
   memoryRevisions,
   ratelimits,
   referenceLogs,

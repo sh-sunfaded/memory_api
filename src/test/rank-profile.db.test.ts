@@ -1,0 +1,128 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// ランキング層の配線 (0004 §3・§4, フェーズ1): rank_profile と根拠カードの
+// 露出 (REST と工具)、reflog の補助表 memory_ref_stats の増分更新・雑音の
+// 畳み込み・訂正での弱化。順位は挙動不変 (w_sim=1・他0)。
+import { afterAll, describe, expect, it } from "vitest";
+import { eq, inArray } from "drizzle-orm";
+import { db, memoryRefStats } from "../../api/[...path]";
+import { closeDb, req, scope, tokens } from "./helpers";
+
+afterAll(async () => {
+  await closeDb();
+});
+
+const write = async (writer: string, sc: { type: "project"; id: string }, title: string, content: string, extra: Record<string, unknown> = {}) => {
+  const w = await req("POST", "/memory", { token: writer, body: { type: "fact", scope: sc, title, content, ...extra } });
+  expect(w.status).toBe(201);
+  return w.json.id as string;
+};
+
+// reflog 更新は waitUntil (テストでは fire-and-forget) なので行が現れるまで待つ
+const statsOf = async (ids: string[], until: (rows: Array<typeof memoryRefStats.$inferSelect>) => boolean) => {
+  for (let i = 0; i < 50; i++) {
+    const rows = await db.select().from(memoryRefStats).where(inArray(memoryRefStats.memoryId, ids));
+    if (until(rows)) return rows;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return db.select().from(memoryRefStats).where(inArray(memoryRefStats.memoryId, ids));
+};
+
+describe("POST /memory/search: rank_profile と根拠カード", () => {
+  it("各結果に profile (6項目+説明) と card を付け、順位は類似度降順のまま", async () => {
+    const t = await tokens();
+    const sc = scope("rankprof");
+    const a = await write(t.writer, sc, "灯台は岬の先にある", "白い灯台が夜に回る。", {
+      evidence: [{ kind: "document", ref: "knowledge://memory_api/0004.md@04c83c95#s3", quote: "灯台" }],
+    });
+    await write(t.writer, sc, "港には漁船が並ぶ", "朝の市場で魚が売られる。");
+    await write(t.writer, sc, "山の上に神社がある", "石段が三百段続く。");
+
+    const r = await req("POST", "/memory/search", { token: t.reader, body: {
+      scope: sc, q: "灯台は岬の先にある\n白い灯台が夜に回る。", limit: 3,
+    }});
+    expect(r.status).toBe(200);
+    const res = r.json.results as any[];
+    expect(res).toHaveLength(3);
+    expect(res[0].id).toBe(a);
+    const sims = res.map((x) => x.similarity);
+    expect([...sims].sort((x, y) => y - x)).toEqual(sims);
+    for (const x of res) {
+      expect(Object.keys(x.profile)).toEqual(expect.arrayContaining(
+        ["sim", "type", "reflog", "freshness", "granularityRanks", "activation", "explain"]));
+      expect(x.profile.activation).toBeCloseTo(x.similarity, 6);
+      expect(x.profile.sim).toBeCloseTo(x.similarity, 6);
+      expect(x.card.rank_basis).toEqual(x.profile.explain);
+    }
+    expect(res[0].card.citation).toEqual({ status: "quoted", support: "unverified", items: 1 });
+    expect(res[0].card.source.unique).toBe(true);
+    expect(res[1].card.citation.status).toBe("none");
+    expect(r.json.rank).toMatchObject({ weights: { w_sim: 1, w_type: 0, w_ref: 0, w_fresh: 0, w0: 0 } });
+  });
+
+  it("工具 memory_search でも profile と card が見える", async () => {
+    const t = await tokens();
+    const sc = scope("rankmcp");
+    const id = await write(t.writer, sc, "工具経由の順位根拠", "MCP でも rank_profile が出る。");
+    const r = await req("POST", "/mcp", { token: t.reader, body: {
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "memory_search", arguments: { scope: sc, q: "工具経由の順位根拠\nMCP でも rank_profile が出る。" } },
+    }});
+    expect(r.status).toBe(200);
+    const out = JSON.parse(r.json.result.content[0].text);
+    expect(out.results[0].id).toBe(id);
+    expect(out.results[0].profile.explain.dominant).toBe("sim");
+    expect(out.results[0].card.source).toEqual({ refs: [], unique: false });
+  });
+});
+
+describe("memory_ref_stats: reflog の統計量への畳み込み", () => {
+  it("検索で返した id を増分更新し、同じ subject・同じ q の10分以内の反復は1回に畳む", async () => {
+    const t = await tokens();
+    const sc = scope("refstats");
+    const a = await write(t.writer, sc, "蔵の鍵は二階の箪笥", "鍵束は赤い紐で括ってある。");
+    const b = await write(t.writer, sc, "井戸は裏庭にある", "釣瓶は錆びている。");
+    const q = "蔵の鍵は二階の箪笥\n鍵束は赤い紐で括ってある。";
+
+    const r1 = await req("POST", "/memory/search", { token: t.reader, body: { scope: sc, q, limit: 2 } });
+    expect(r1.status).toBe(200);
+    const first = await statsOf([a, b], (rows) => rows.length === 2);
+    expect(first).toHaveLength(2);
+    for (const s of first) {
+      expect(s.s1).toBeCloseTo(1, 10);
+      expect(s.s7).toBeCloseTo(1, 10);
+      expect(s.s30).toBeCloseTo(1, 10);
+    }
+
+    // 同一問いの即時反復: 畳まれて増えない
+    await req("POST", "/memory/search", { token: t.reader, body: { scope: sc, q, limit: 2 } });
+    await new Promise((r) => setTimeout(r, 300));
+    const again = await db.select().from(memoryRefStats).where(eq(memoryRefStats.memoryId, a));
+    expect(again[0].s1).toBeCloseTo(1, 10);
+
+    // 別の問い: 強化される (減衰はほぼ0なので約2)
+    await req("POST", "/memory/search", { token: t.reader, body: { scope: sc, q: "鍵はどこ", limit: 2 } });
+    const third = await statsOf([a], (rows) => rows.length === 1 && rows[0].s1 > 1.5);
+    expect(third[0].s1).toBeGreaterThan(1.9);
+    expect(third[0].s30).toBeGreaterThan(1.99);
+
+    // 次の検索では reflog 成分が正になる
+    const r4 = await req("POST", "/memory/search", { token: t.reader, body: { scope: sc, q, limit: 1 } });
+    expect(r4.json.results[0].profile.reflog).toBeGreaterThan(0);
+  });
+
+  it("訂正 (correct) で統計は0に戻る (条件付き強化の弱化側)", async () => {
+    const t = await tokens();
+    const sc = scope("refreset");
+    const a = await write(t.writer, sc, "物置の脚立は銀色", "三段の脚立。");
+    await req("POST", "/memory/search", { token: t.reader, body: { scope: sc, q: "脚立", limit: 1 } });
+    const before = await statsOf([a], (rows) => rows.length === 1);
+    expect(before).toHaveLength(1);
+
+    const p = await req("PATCH", "/memory/" + a, { token: t.writer, body: { content: "四段の脚立。" } });
+    expect(p.status).toBe(200);
+    const after = await db.select().from(memoryRefStats).where(eq(memoryRefStats.memoryId, a));
+    expect(after).toHaveLength(0);
+  });
+});
