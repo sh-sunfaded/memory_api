@@ -184,6 +184,13 @@ describe("parseCliArgs (投入の自動化の口)", () => {
     expect(() => parseCliArgs(["a.md", "--topic", "t", "--version", "v", "--from-unit", "2", "--to-unit", "1"])).toThrow("to-unit");
     expect(() => parseCliArgs(["a.md", "--topic", "t", "--version", "v", "--to-unit", "1.5"])).toThrow("to-unit");
   });
+
+  it("confirm を解釈する (同節2粒度の409を承知で通す口)", () => {
+    const a = parseCliArgs(["a.md", "--topic", "t", "--version", "v", "--write", "--confirm"]);
+    expect(a.confirm).toBe(true);
+    const b = parseCliArgs(["a.md", "--topic", "t", "--version", "v", "--write"]);
+    expect(b.confirm).toBe(false);
+  });
 });
 
 describe("buildIdem (ヘッダーに載せる冪等キーの `ASCII` 保証)", () => {

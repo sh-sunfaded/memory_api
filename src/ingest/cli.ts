@@ -29,6 +29,7 @@ export type CliArgs = {
   fromUnit: number | null;
   toUnit: number | null;
   mode: IngestMode;
+  confirm: boolean;
   baseUrl: string;
   token: string;
 };
@@ -54,6 +55,7 @@ export const parseCliArgs = (argv: string[]): CliArgs => {
       "to-unit": { type: "string" },
       "dry-run": { type: "boolean" },
       write: { type: "boolean" },
+      confirm: { type: "boolean" },
       "base-url": { type: "string" },
       token: { type: "string" },
     },
@@ -97,6 +99,7 @@ export const parseCliArgs = (argv: string[]): CliArgs => {
     fromUnit,
     toUnit,
     mode,
+    confirm: values.confirm === true,
     baseUrl: values["base-url"] ?? "",
     token: values.token ?? "",
   };
@@ -125,13 +128,14 @@ const asciiOrHash = (s: string): string =>
 export const buildIdem = (meta: IngestMeta, u: IngestUnit): string =>
   `ingest:${asciiOrHash(meta.topic)}/${asciiOrHash(meta.file)}@${asciiOrHash(meta.version)}#${asciiOrHash(u.sectionId)}/${u.granularity}/${u.ordinal}`;
 
-/** 1件を POST /memory へ送る (dry_run も同じ口で予行演習する) */
+/** 1件を POST /memory へ送る (dry_run も同じ口で予行演習する。confirm は類似409を承知で通す) */
 const postMemory = async (
   baseUrl: string,
   token: string,
   req: WriteRequest,
   idem: string,
   dryRun: boolean,
+  confirm: boolean,
 ): Promise<unknown> => {
   const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/memory`, {
     method: "POST",
@@ -140,7 +144,7 @@ const postMemory = async (
       authorization: `Bearer ${token}`,
       "idempotency-key": idem,
     },
-    body: JSON.stringify({ ...req, dry_run: dryRun }),
+    body: JSON.stringify({ ...req, dry_run: dryRun, confirm }),
   });
   const json: unknown = await res.json().catch(() => null);
   if (res.status !== 201 && res.status !== 200) {
@@ -181,7 +185,7 @@ export const main = async (): Promise<void> => {
   let ok = 0;
   let conflicts = 0;
   for (let i = 0; i < requests.length; i += 1) {
-    const res = await postMemory(baseUrl, token, requests[i], idems[i], dryRun) as { dry_run?: boolean; would_conflict?: boolean };
+    const res = await postMemory(baseUrl, token, requests[i], idems[i], dryRun, args.confirm) as { dry_run?: boolean; would_conflict?: boolean };
     if (res.would_conflict === true) conflicts += 1;
     ok += 1;
     console.error(`[${ok}/${requests.length}] ${requests[i].title}${res.would_conflict === true ? " (衝突候補)" : ""}`);
