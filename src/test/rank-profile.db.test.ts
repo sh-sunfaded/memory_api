@@ -126,3 +126,52 @@ describe("memory_ref_stats: reflog の統計量への畳み込み", () => {
     expect(after).toHaveLength(0);
   });
 });
+
+// ===== フェーズ2 (0004 §5 決定9・11, 2026-12-09) =====
+describe("POST /memory/search: 粒度RRF融合と相対時刻の基準時注入", () => {
+  it("section・fixed・タグ無しの3表を融合し、上位3件は各表の首位になる", async () => {
+    const t = await tokens();
+    const sc = scope("rrf");
+    const q = "粒度融合の検査対象の節\n節の全文がここにある。";
+    const sec = await write(t.writer, sc, "粒度融合の検査対象の節", "節の全文がここにある。", { tags: ["granularity:section"] });
+    await write(t.writer, sc, "別の節A", "section の二番手。", { tags: ["granularity:section"] });
+    await write(t.writer, sc, "別の節B", "section の三番手。", { tags: ["granularity:section"] });
+    await write(t.writer, sc, "固定長片A", "fixed の一番手。", { tags: ["granularity:fixed"] });
+    await write(t.writer, sc, "固定長片B", "fixed の二番手。", { tags: ["granularity:fixed"] });
+    await write(t.writer, sc, "手書きの記憶", "タグ無しの一件。");
+
+    const r = await req("POST", "/memory/search", { token: t.reader, body: { scope: sc, q, limit: 6 } });
+    expect(r.status).toBe(200);
+    const res = r.json.results as any[];
+    expect(res).toHaveLength(6);
+    expect(res[0].id).toBe(sec);
+    expect(new Set(res.slice(0, 3).map((x) => x.profile.rrf.list))).toEqual(new Set(["section", "fixed", "untagged"]));
+    for (const x of res.slice(0, 3)) expect(x.profile.rrf.rank).toBe(1);
+    expect(res[0].profile.explain.order).toBe("rrf");
+    expect(r.json.rank).toMatchObject({ basis: "composite-v1+rrf", rrf_k: 60 });
+  });
+
+  it("基準時 (as_of か現在) と問いの相対時刻の解釈を profile と応答に載せ、本文の相対時刻は書込時刻で解く", async () => {
+    const t = await tokens();
+    const sc = scope("reltime");
+    await write(t.writer, sc, "昨日の打合せで索引方針を決めた", "先週の検証結果を受けた。");
+    const asOf = "2027-01-06T03:00:00.000Z"; // JST 2027-01-06 (水) 12:00
+    const r = await req("POST", "/memory/search", { token: t.reader, body: {
+      scope: sc, q: "先週決めた索引方針", as_of: asOf, limit: 1,
+    }});
+    expect(r.status).toBe(200);
+    expect(r.json.basetime).toBe(asOf);
+    expect(r.json.relative_time).toEqual([{
+      expr: "先週", unit: "week", from: "2026-12-27T15:00:00.000Z", to: "2027-01-03T15:00:00.000Z",
+    }]);
+    expect(r.json.results).toHaveLength(1);
+    expect(r.json.results[0].profile.basetime).toBe(asOf);
+
+    const r2 = await req("POST", "/memory/search", { token: t.reader, body: { scope: sc, q: "昨日の打合せ", limit: 1 } });
+    const x = r2.json.results[0];
+    expect(x.profile.basetime).toBe(r2.json.basetime);
+    expect(x.profile.relative_time).toEqual(r2.json.relative_time);
+    expect(x.card.relative_time.anchor).toBe(x.created_at);
+    expect(x.card.relative_time.spans.map((s: any) => s.expr)).toEqual(["昨日", "先週"]);
+  });
+});

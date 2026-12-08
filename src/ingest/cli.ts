@@ -13,6 +13,8 @@ import { basename } from "node:path";
 import { createHash } from "node:crypto";
 import { chunkMarkdown } from "./chunker";
 import { buildWriteRequest } from "./build";
+import { nearDupCandidates, refineCandidates, SIMHASH_PARAMS } from "./simhash";
+import type { RefinedPair } from "./simhash";
 import type { IngestUnit } from "./chunker";
 import type { IngestMeta, MemoryTypeLite, ScopeTypeLite, WriteRequest } from "./build";
 
@@ -153,6 +155,38 @@ const postMemory = async (
   return json;
 };
 
+/** 単位の表示キー (節/粒度/位置) */
+export const unitKey = (u: IngestUnit): string => `${u.sectionId}/${u.granularity}/${u.ordinal}`;
+
+/** 近複製の事前表示の1行 (純関数・unit テストの対象) */
+export const formatNearDup = (p: RefinedPair, titles: Readonly<Record<string, string>>): string => {
+  const verdict = p.verdict === "conflict" ? "409見込み (--confirm が要る)"
+    : p.verdict === "distinct" ? "別物 (類似ガード未満)" : "未精査 (埋め込み無し)";
+  const cos = p.cosine === null ? "-" : p.cosine.toFixed(3);
+  return `近複製候補: ${titles[p.a]} ~ ${titles[p.b]} (hamming ${p.hamming}, cos ${cos}) → ${verdict}`;
+};
+
+/**
+ * 近複製検知の二段構え (0004 §5 決定10): 選んだ単位どうしを Simhash で候補化し、
+ * EMBEDDING_* があれば埋め込みコサインで精査して、投入前に 409 の見込みを表示する。
+ * 既存記憶との衝突は従来どおり API の dry_run (would_conflict) が示す。
+ */
+const reportNearDups = async (units: IngestUnit[], requests: WriteRequest[]): Promise<void> => {
+  const keys = units.map(unitKey);
+  const pairs = nearDupCandidates(units.map((u, i) => ({ key: keys[i], text: requests[i].content })));
+  const texts: Record<string, string> = {};
+  const titles: Record<string, string> = {};
+  keys.forEach((k, i) => { texts[k] = `${requests[i].title}\n${requests[i].content}`; titles[k] = requests[i].title; });
+  const canEmbed = ["EMBEDDING_BASE_URL", "EMBEDDING_API_KEY", "EMBEDDING_MODEL"].every((n) => (process.env[n] ?? "") !== "");
+  const embedFn = canEmbed
+    ? async (t: string): Promise<number[]> => (await (await import("../../api/[...path]")).embed(t)).embedding
+    : null;
+  const refined = await refineCandidates(pairs, texts, embedFn);
+  console.error(`近複製検知 (Simhash ${SIMHASH_PARAMS.bits}bit・k=${SIMHASH_PARAMS.k}・hamming≦${SIMHASH_PARAMS.hammingMax}`
+    + `${canEmbed ? `・cos≧${SIMHASH_PARAMS.cosineMin}で精査` : "・埋め込み精査なし"}): 候補 ${refined.length} 組`);
+  for (const p of refined) console.error(formatNearDup(p, titles));
+};
+
 export const main = async (): Promise<void> => {
   const args = parseCliArgs(process.argv.slice(2));
   const baseUrl = args.baseUrl === "" ? process.env.MEMORY_API_BASE_URL ?? "" : args.baseUrl;
@@ -182,6 +216,7 @@ export const main = async (): Promise<void> => {
     throw new Error("--base-url / --token または env (MEMORY_API_BASE_URL / MEMORY_API_TOKEN) が必要です");
   }
   const dryRun = args.mode === "dry-run";
+  if (dryRun) await reportNearDups(units, requests);
   let ok = 0;
   let conflicts = 0;
   for (let i = 0; i < requests.length; i += 1) {

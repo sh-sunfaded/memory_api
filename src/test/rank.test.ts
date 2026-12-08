@@ -14,6 +14,8 @@ import {
   freshnessTauDays,
   granularityOf,
   RANK_PARAMS,
+  normalizeForSearch,
+  queryForEmbedding,
   rankCandidates,
   reflogStrength,
   temporalIntent,
@@ -207,5 +209,78 @@ describe("rankCandidates", () => {
     expect(freshOut[0].profile.explain.gap_driver).toBe("freshness");
     expect(freshOut[0].profile.explain.intent).toBe("current");
     expect(freshOut[0].profile.explain.freshness_tau_days).toBe(14);
+  });
+});
+
+// ===== フェーズ2 (0004 §5 決定9・12, 2026-12-09 askで本人確定) =====
+describe("RANK_PARAMS (フェーズ2)", () => {
+  it("RRF 定数 k=60、粒度ごとの候補は max(limit×3, 30)", () => {
+    expect(RANK_PARAMS.rrfK).toBe(60);
+    expect(RANK_PARAMS.perGranularityCandidates(3)).toBe(30);
+    expect(RANK_PARAMS.perGranularityCandidates(20)).toBe(60);
+  });
+});
+
+describe("rankCandidates + RRF 粒度融合", () => {
+  const cand = (id: string, sim: number, g: string | null): RankCandidate => ({
+    id, type: "fact", sim, updatedAt: NOW, tags: g ? ["granularity:" + g] : [], refStats: null,
+  });
+  const ctx = { now: NOW, intent: "none" as const, typeWeights: typeWeights({ fact: 3 }) };
+
+  it("粒度別 (section/fixed/タグ無し) の順位表を 1/(k+r) で融合し、同点は合成スコア順", () => {
+    const out = rankCandidates([
+      cand("s1", 0.95, "section"), cand("f1", 0.94, "fixed"), cand("s2", 0.93, "section"),
+      cand("f2", 0.92, "fixed"), cand("n1", 0.50, null), cand("s3", 0.40, "section"),
+    ], ctx, RANK_PARAMS.weights, { rrfK: 60 });
+    expect(out.map((r) => r.id)).toEqual(["s1", "f1", "n1", "s2", "f2", "s3"]);
+    expect(out[2].profile.rrf).toEqual({ list: "untagged", rank: 1, score: 1 / 61 });
+    expect(out[3].profile.rrf).toEqual({ list: "section", rank: 2, score: 1 / 62 });
+    expect(out[3].profile.granularityRanks).toEqual({ section: 2 });
+    expect(out[2].profile.granularityRanks).toEqual({});
+  });
+
+  it("説明は融合後の順で次点を取り、order=rrf を明示する", () => {
+    const out = rankCandidates([
+      cand("s1", 0.9, "section"), cand("s2", 0.8, "section"), cand("f1", 0.7, "fixed"),
+    ], ctx, RANK_PARAMS.weights, { rrfK: 60 });
+    expect(out.map((r) => r.id)).toEqual(["s1", "f1", "s2"]);
+    expect(out[0].profile.explain.order).toBe("rrf");
+    expect(out[0].profile.explain.gap_to_next).toBeCloseTo(0.2, 10);
+    // 融合で上がった f1 は次点 s2 より合成スコアが低い: 差の主因は無し (順位は融合が決めた)
+    expect(out[1].profile.explain.gap_to_next).toBeCloseTo(-0.1, 10);
+    expect(out[1].profile.explain.gap_driver).toBeNull();
+  });
+
+  it("融合しない呼び出しは order=composite (フェーズ1の挙動)", () => {
+    const out = rankCandidates([cand("a", 0.9, null)], ctx);
+    expect(out[0].profile.explain.order).toBe("composite");
+    expect(out[0].profile.rrf).toBeNull();
+  });
+});
+
+describe("表記ゆれ補正 (決定12): 検索引きの正規化", () => {
+  it("normalizeQuery に加え、英字の小文字化・波ダッシュ・曲がり引用符を揃える", () => {
+    expect(normalizeForSearch("ＡＰＩ　Key")).toBe("api key");
+    expect(normalizeForSearch("1〜3件")).toBe("1~3件");
+    expect(normalizeForSearch("1～3件")).toBe("1~3件");
+    expect(normalizeForSearch("“RRF” と ‘k’")).toBe('"rrf" と \'k\'');
+    expect(normalizeForSearch("サーバ-")).toBe("サーバー");
+  });
+  it("冪等で、仮名の揺れ (ひらがな/カタカナ) は畳まない", () => {
+    for (const q of ["ＡＰＩ　Key", "なぜNeonなのか", "さーばー と サーバー"]) {
+      expect(normalizeForSearch(normalizeForSearch(q))).toBe(normalizeForSearch(q));
+    }
+    expect(normalizeForSearch("さーばー と サーバー")).toBe("さーばー と サーバー");
+  });
+  it("queryForEmbedding は既定で有効、QUERY_NORMALIZE=off で素通し", () => {
+    const prev = process.env.QUERY_NORMALIZE;
+    try {
+      delete process.env.QUERY_NORMALIZE;
+      expect(queryForEmbedding("なぜNeon\nなのか")).toBe("なぜneon なのか");
+      process.env.QUERY_NORMALIZE = "off";
+      expect(queryForEmbedding("なぜNeon\nなのか")).toBe("なぜNeon\nなのか");
+    } finally {
+      if (prev === undefined) delete process.env.QUERY_NORMALIZE; else process.env.QUERY_NORMALIZE = prev;
+    }
   });
 });

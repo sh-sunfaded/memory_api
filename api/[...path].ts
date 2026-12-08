@@ -1068,11 +1068,11 @@ export const dryRunWrite = async (input: WriteMemoryInput): Promise<DryRunResult
 
 // ===== クエリ正規化 (0002 §2・§16・§18。クエリ側のみ・書込側は対象外) =====
 // 保存済みの本文は無変更のまま、検索時の問い文字列だけを整える。表・索引・
-// 埋め込みモデルには触れない。QUERY_NORMALIZE=on のときだけ有効 (既定オフ。
-// M14の基線取得後に前後比較してから既定を決める)。
+// 埋め込みモデルには触れない。フェーズ2 (2026-12-09) から既定で有効
+// (QUERY_NORMALIZE=off で無効)。検索引きでは下の normalizeForSearch を通す。
 // 適用順: NFKC → 空白統一 → 不可視文字除去 → 長音統一 → 反復圧縮 → 空白整理。
-// 冪等。結果が空になるときは元の文字列を返す。かな折り畳み・小文字化・
-// 形態素分割は実施しない (採決・実測待ち)。
+// 冪等。結果が空になるときは元の文字列を返す。かな折り畳み・形態素分割は
+// 実施しない。小文字化は normalizeForSearch 側 (この関数の契約は変えない)。
 const RE_INVISIBLE = /[\p{Cc}\p{Cf}\u2028\u2029]/gu;
 // NFKC後に残るダッシュ類 (と半角ハイフン) は、カタカナの直後に限り長音へ寄せる。
 const RE_DASH_AFTER_KATAKANA = /(?<=[\u30A1-\u30FA\u30FC])[-\u2010-\u2015\u2212]/gu;
@@ -1086,8 +1086,21 @@ export const normalizeQuery = (q: string): string => {
   return t === "" ? q : t;
 }
 
-const queryForEmbedding = (q: string): string =>
-  process.env.QUERY_NORMALIZE === "on" ? normalizeQuery(q) : q;
+// 表記ゆれ補正 (0004 §5 決定12, フェーズ2 2026-12-09 askで本人確定): 検索引き
+// (/memory/search・工具) の問いだけを、normalizeQuery に加えて英字の小文字化・
+// 波ダッシュ (〜/～) の統一・曲がり引用符の直線化で揃える。仮名の揺れ
+// (ひらがな/カタカナ) は畳まない。書込側の本文・埋め込みは変えない。冪等。
+export const normalizeForSearch = (q: string): string => {
+  let t = normalizeQuery(q);
+  t = t.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  t = t.replace(/[\u301C\uFF5E]/g, "~");
+  t = t.replace(/[\u201C\u201D\u201E\u201F]/g, '"').replace(/[\u2018\u2019\u201A\u201B]/g, "'");
+  return t === "" ? q : t;
+};
+
+// 既定で有効 (フェーズ2で既定を on へ。QUERY_NORMALIZE=off で素通しに戻せる)
+export const queryForEmbedding = (q: string): string =>
+  process.env.QUERY_NORMALIZE === "off" ? q : normalizeForSearch(q);
 
 // ===== ランキング層: 合成スコア (0004 §3・§4, フェーズ1) =====
 // A(m,q) = w0 + w_sim·cos(q,m) + w_type·tw(type) + w_ref·reflog(m) + w_fresh·freshness(m,q)
@@ -1107,7 +1120,58 @@ export const RANK_PARAMS = {
   freshTauDays: { default: 90, current: 14, todo: 14 },
   // 雑音の畳み込み窓 (決定4): 同 subject・同問いの反復はこの窓で1回
   reflogDedupMinutes: 10,
+  // 粒度融合 (決定9, フェーズ2): RRF 定数 k と粒度ごとの候補件数 max(limit×3, 30)
+  rrfK: 60,
+  perGranularityCandidates: (limit: number): number => Math.max(limit * 3, 30),
 } as const;
+
+// ===== 相対時刻のクエリ時解釈 (0004 §5 決定11, フェーズ2 2026-12-09 askで本人確定) =====
+// 定型語 (今日/昨日/一昨日・おととい/明日/今週/先週/来週/今月/先月/来月/今年/去年・昨年/来年。
+// 「昨年」に食われないよう一昨年も読む) と N日前/N週(間)前/Nか月前/N年前 を、基準時
+// (as_of か現在) の Asia/Tokyo の暦で [from, to) の区間に解く。週は月曜始まり。
+// 数字は算用数字のみ (NFKC で全角も可)。本文は書き換えない (解釈結果を載せるだけ)。
+export type RelativeUnit = "day" | "week" | "month" | "year";
+export type RelativeSpan = { expr: string; unit: RelativeUnit; from: string; to: string };
+
+const JST_MS = 9 * 3600_000;
+const RELATIVE_WORDS: Record<string, [RelativeUnit, number]> = {
+  一昨日: ["day", -2], おととい: ["day", -2], 昨日: ["day", -1], 今日: ["day", 0], 明日: ["day", 1],
+  先週: ["week", -1], 今週: ["week", 0], 来週: ["week", 1],
+  先月: ["month", -1], 今月: ["month", 0], 来月: ["month", 1],
+  一昨年: ["year", -2], 去年: ["year", -1], 昨年: ["year", -1], 今年: ["year", 0], 来年: ["year", 1],
+};
+const RE_RELATIVE = new RegExp(
+  "(" + Object.keys(RELATIVE_WORDS).sort((a, b) => b.length - a.length).join("|") + ")"
+  + "|(\\d+)(日|週間|週|[かヶカヵケ]月|年)前", "gu");
+
+export const resolveRelativeTimes = (text: string, base: Date): RelativeSpan[] => {
+  const j = new Date(base.getTime() + JST_MS);
+  const y = j.getUTCFullYear(), m = j.getUTCMonth(), d = j.getUTCDate();
+  const dow = (j.getUTCDay() + 6) % 7; // 月曜=0
+  const at = (yy: number, mm: number, dd: number): string => new Date(Date.UTC(yy, mm, dd) - JST_MS).toISOString();
+  const span = (unit: RelativeUnit, o: number): [string, string] => {
+    switch (unit) {
+      case "day": return [at(y, m, d + o), at(y, m, d + o + 1)];
+      case "week": return [at(y, m, d - dow + 7 * o), at(y, m, d - dow + 7 * o + 7)];
+      case "month": return [at(y, m + o, 1), at(y, m + o + 1, 1)];
+      case "year": return [at(y + o, 0, 1), at(y + o + 1, 0, 1)];
+    }
+  };
+  const out: RelativeSpan[] = [];
+  for (const mt of text.normalize("NFKC").matchAll(RE_RELATIVE)) {
+    let unit: RelativeUnit, o: number;
+    if (mt[1]) {
+      [unit, o] = RELATIVE_WORDS[mt[1]];
+    } else {
+      const n = Number(mt[2]);
+      unit = mt[3] === "日" ? "day" : mt[3] === "年" ? "year" : mt[3].endsWith("月") ? "month" : "week";
+      o = -n;
+    }
+    const [from, to] = span(unit, o);
+    out.push({ expr: mt[0], unit, from, to });
+  }
+  return out;
+};
 
 // 型重み (決定2): 自己情報量/最大。p(t) は scope 内 active の型比率 (+1平滑化)
 export const typeWeights = (counts: Partial<Record<string, number>>): Record<string, number> => {
@@ -1221,6 +1285,7 @@ export type RankCandidate = {
 };
 
 export type RankExplain = {
+  order: "composite" | "rrf";
   dominant: keyof RankComponents;
   contributions: RankContributions;
   gap_to_next: number | null;
@@ -1233,17 +1298,21 @@ export type RankProfile = RankComponents & {
   granularityRanks: Record<string, number>;
   activation: number;
   reflog_sums: number[];
+  rrf: { list: string; rank: number; score: number } | null;
   explain: RankExplain;
 };
 
 const COMPONENT_KEYS = ["sim", "type", "reflog", "freshness"] as const;
 
 // 候補 (類似度降順で渡す) に合成スコアを付けて並べ替える。同点は入力順 (安定)。
-// 説明は問い依存: この問いで最も寄与した成分と、次点との差を作った成分を名指す。
+// opts.rrfK を渡すと粒度融合 (決定9): 粒度別 (section/fixed/タグ無し) の順位表を
+// 合成スコア順で作り、score_rrf = Σ_g 1/(k + r_g) で融合する (同点は合成スコア順)。
+// 説明は問い依存: この問いで最も寄与した成分と、最終順の次点との差を作った成分を名指す。
 export const rankCandidates = <C extends RankCandidate>(
   cands: readonly C[],
   ctx: { now: Date; intent: TemporalIntent; typeWeights: Record<string, number> },
   weights: RankWeights = RANK_PARAMS.weights,
+  opts: { rrfK?: number } = {},
 ): Array<C & { profile: RankProfile }> => {
   const scored = cands.map((c, i) => {
     const tau = freshnessTauDays(c.type, ctx.intent);
@@ -1257,12 +1326,21 @@ export const rankCandidates = <C extends RankCandidate>(
     return { c, i, x, tau, sums: ref.sums, ...composeActivation(x, weights) };
   });
   scored.sort((a, b) => (b.activation - a.activation) || (a.i - b.i));
-  const gRank: Record<string, number> = {};
-  return scored.map((s, k) => {
-    const next = scored[k + 1];
+  const listCount: Record<string, number> = {};
+  const listed = scored.map((s, k) => {
     const g = granularityOf(s.c.tags);
-    const granularityRanks: Record<string, number> = {};
-    if (g) { gRank[g] = (gRank[g] ?? 0) + 1; granularityRanks[g] = gRank[g]; }
+    const list = g ?? "untagged";
+    listCount[list] = (listCount[list] ?? 0) + 1;
+    const rank = listCount[list];
+    const rrf = opts.rrfK === undefined ? null : { list, rank, score: 1 / (opts.rrfK + rank) };
+    return { ...s, g, rank, rrf, k };
+  });
+  if (opts.rrfK !== undefined) {
+    listed.sort((a, b) => ((b.rrf?.score ?? 0) - (a.rrf?.score ?? 0)) || (a.k - b.k));
+  }
+  return listed.map((s, k) => {
+    const next = listed[k + 1];
+    const granularityRanks: Record<string, number> = s.g ? { [s.g]: s.rank } : {};
     const dominant = COMPONENT_KEYS.reduce((best, key) =>
       Math.abs(s.contributions[key]) > Math.abs(s.contributions[best]) ? key : best, "sim" as keyof RankComponents);
     let gapDriver: keyof RankComponents | null = null;
@@ -1280,7 +1358,9 @@ export const rankCandidates = <C extends RankCandidate>(
         granularityRanks,
         activation: s.activation,
         reflog_sums: s.sums,
+        rrf: s.rrf,
         explain: {
+          order: opts.rrfK === undefined ? "composite" : "rrf",
           dominant,
           contributions: s.contributions,
           gap_to_next: next ? s.activation - next.activation : null,
@@ -1363,35 +1443,61 @@ export const searchMemories = async (p: SearchInput) => {
   // 近傍索引の窓を通す (vectorScan, M05): HNSW はフィルタ (scope/trust 等) を
   // 無視して全体近傍のみ返すので、 iterative scan なしでは該当行が 0 件に
   // なる実測があった。ここも tx 内で SET LOCAL してから同じ接続で読む。
-  const rows = await vectorScanOn(db, (tx) => tx.select({
-    id: memories.id,
-    type: memories.type,
-    title: memories.title,
-    content: memories.content,
-    reason: memories.reason,
-    evidence: memories.evidence,
-    trust: memories.trust,
-    supersedes: memories.supersedes,
-    validFrom: memories.validFrom,
-    updatedAt: memories.updatedAt,
-    tags: memories.tags,
-    similarity: sql<number>`1 - (embedding <=> ${vecJson}::vector)`,
-  }).from(memories)
-    .where(and(...conds))
-    .orderBy(sql`embedding <=> ${vecJson}::vector`)
-    .limit(p.limit));
+  // 粒度融合 (0004 §5 決定9, フェーズ2): 粒度別 (section/fixed/タグ無し) に
+  // max(limit×3, 30) 件ずつ近傍を取り、合成スコア順の粒度別順位表を RRF で融合する。
+  // 索引は粒度別のまま (融合は検索時の順位計算に限る)。
+  const perList = RANK_PARAMS.perGranularityCandidates(p.limit);
+  const listConds = [
+    sql`${memories.tags} @> ARRAY['granularity:section']::text[]`,
+    sql`${memories.tags} @> ARRAY['granularity:fixed']::text[]`,
+    sql`NOT (${memories.tags} && ARRAY['granularity:section', 'granularity:fixed']::text[])`,
+  ];
+  const lists = await vectorScanOn(db, async (tx) => {
+    const out = [];
+    for (const lc of listConds) {
+      out.push(await tx.select({
+        id: memories.id,
+        type: memories.type,
+        title: memories.title,
+        content: memories.content,
+        reason: memories.reason,
+        evidence: memories.evidence,
+        trust: memories.trust,
+        supersedes: memories.supersedes,
+        validFrom: memories.validFrom,
+        createdAt: memories.createdAt,
+        updatedAt: memories.updatedAt,
+        tags: memories.tags,
+        similarity: sql<number>`1 - (embedding <=> ${vecJson}::vector)`,
+      }).from(memories)
+        .where(and(...conds, lc))
+        .orderBy(sql`embedding <=> ${vecJson}::vector`)
+        .limit(perList));
+    }
+    return out;
+  });
+  const seen = new Set<string>();
+  const rows = lists.flat().filter((r) => (seen.has(r.id) ? false : (seen.add(r.id), true)))
+    .sort((a, b) => Number(b.similarity) - Number(a.similarity));
   // ランキング層 (0004 §3・§4): 成分の統計を引いて合成スコアで並べ、
-  // rank_profile と根拠カードを付ける。鮮度・reflog の基準時は as_of (監査再現) か現在。
+  // rank_profile と根拠カードを付ける。鮮度・reflog・相対時刻の基準時は
+  // as_of (監査再現) か現在 (決定11: 基準時の明示注入)。
   const now = p.as_of ? new Date(p.as_of) : new Date();
+  const basetime = now.toISOString();
+  const relativeTime = resolveRelativeTimes(p.q, now);
   const [counts, stats] = await Promise.all([typeCountsIn(p.scope), refStatsFor(rows.map((r) => r.id))]);
   const ranked = rankCandidates(
     rows.map((r) => ({ ...r, sim: Number(r.similarity), refStats: stats.get(r.id) ?? null })),
     { now, intent: temporalIntent(p.q), typeWeights: typeWeights(counts) },
-  );
+    RANK_PARAMS.weights,
+    { rrfK: RANK_PARAMS.rrfK },
+  ).slice(0, p.limit);
   return {
     matched_by: ["semantic"] as string[],
     model,
-    rank: { weights: RANK_PARAMS.weights, basis: "composite-v1" },
+    rank: { weights: RANK_PARAMS.weights, basis: "composite-v1+rrf", rrf_k: RANK_PARAMS.rrfK },
+    basetime,
+    relative_time: relativeTime,
     results: ranked.map((r) => ({
       id: r.id,
       type: r.type,
@@ -1402,9 +1508,18 @@ export const searchMemories = async (p: SearchInput) => {
       trust: r.trust,
       supersedes: r.supersedes,
       valid_from: r.validFrom.toISOString(),
+      created_at: r.createdAt.toISOString(),
       similarity: Number(r.similarity),
-      profile: r.profile,
-      card: { ...evidenceCard(r.evidence), rank_basis: r.profile.explain },
+      profile: { ...r.profile, basetime, relative_time: relativeTime },
+      card: {
+        ...evidenceCard(r.evidence),
+        rank_basis: r.profile.explain,
+        // 本文の相対時刻は書込時刻を基準に解く (本文は書き換えない)
+        relative_time: {
+          anchor: r.createdAt.toISOString(),
+          spans: resolveRelativeTimes(r.title + "\n" + r.content, r.createdAt),
+        },
+      },
     })),
   };
 }
