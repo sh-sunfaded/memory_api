@@ -4,7 +4,7 @@
 
 // 投入の自動化 (仕様会議第2回採決①「投入単位と投入の自動化」) の口。
 // Knowledge本文の md ファイルを2粒度に切り、版リンク3点組を付けて
-// POST /memory へ流す。実行は devhost 側の本人が行う (EMBEDDING_API_KEY
+// POST /memory へ流す。実行は `devhost` 側の本人が行う (EMBEDDING_API_KEY
 // が要るため Vibe 側からは書けない。M14 基線確定後に投入する)。
 
 import { readFileSync } from "node:fs";
@@ -12,6 +12,7 @@ import { parseArgs } from "node:util";
 import { basename } from "node:path";
 import { chunkMarkdown } from "./chunker";
 import { buildWriteRequest } from "./build";
+import type { IngestUnit } from "./chunker";
 import type { IngestMeta, MemoryTypeLite, ScopeTypeLite, WriteRequest } from "./build";
 
 export type IngestMode = "print" | "dry-run" | "write";
@@ -24,6 +25,8 @@ export type CliArgs = {
   scopeType: ScopeTypeLite;
   scopeId: string;
   chunkChars: number;
+  fromUnit: number | null;
+  toUnit: number | null;
   mode: IngestMode;
   baseUrl: string;
   token: string;
@@ -31,7 +34,7 @@ export type CliArgs = {
 
 const MEMORY_TYPES: readonly MemoryTypeLite[] = ["constraint", "decision", "fact", "preference", "todo"];
 const SCOPE_TYPES: readonly ScopeTypeLite[] = ["project", "user"];
-/** chunkChars の天井 (冠の見出し込みでも content 上限 10000 に触れない余裕) */
+/** chunkChars の天井 (冠の見出し込みでも `content` 上限 10000 に触れない余裕) */
 const CHUNK_CHARS_MAX = 9000;
 
 /** 引数を解析する (純関数・unit テストの対象)。env は main 側で読む。 */
@@ -46,6 +49,8 @@ export const parseCliArgs = (argv: string[]): CliArgs => {
       "scope-type": { type: "string" },
       "scope-id": { type: "string" },
       "chunk-chars": { type: "string" },
+      "from-unit": { type: "string" },
+      "to-unit": { type: "string" },
       "dry-run": { type: "boolean" },
       write: { type: "boolean" },
       "base-url": { type: "string" },
@@ -68,6 +73,17 @@ export const parseCliArgs = (argv: string[]): CliArgs => {
   if (!Number.isInteger(chunkChars) || chunkChars < 1 || chunkChars > CHUNK_CHARS_MAX) {
     throw new Error(`--chunk-chars は 1〜${CHUNK_CHARS_MAX} の整数で指定してください`);
   }
+  const fromUnit = values["from-unit"] == null ? null : Number(values["from-unit"]);
+  if (fromUnit !== null && (!Number.isInteger(fromUnit) || fromUnit < 1)) {
+    throw new Error("--from-unit は 1 以上の整数で指定してください");
+  }
+  const toUnit = values["to-unit"] == null ? null : Number(values["to-unit"]);
+  if (toUnit !== null && (!Number.isInteger(toUnit) || toUnit < 1)) {
+    throw new Error("--to-unit は 1 以上の整数で指定してください");
+  }
+  if (fromUnit !== null && toUnit !== null && toUnit < fromUnit) {
+    throw new Error("--to-unit は --from-unit 以上にしてください");
+  }
   const mode: IngestMode = values.write === true ? "write" : values["dry-run"] === true ? "dry-run" : "print";
   return {
     file,
@@ -77,10 +93,23 @@ export const parseCliArgs = (argv: string[]): CliArgs => {
     scopeType,
     scopeId: values["scope-id"] ?? values.topic,
     chunkChars,
+    fromUnit,
+    toUnit,
     mode,
     baseUrl: values["base-url"] ?? "",
     token: values.token ?? "",
   };
+};
+
+/**
+ * 単位配列を通し番号 (1 始まり) の範囲で選ぶ (rate limit 60/h の窓あたり投入に分割するため。
+ * IngestUnit.ordinal は粒度内・節内の番号なので混同注意)
+ */
+export const selectUnits = (units: IngestUnit[], from: number | null, to: number | null): IngestUnit[] => {
+  if (from !== null && to !== null && to < from) {
+    throw new Error("--to-unit は --from-unit 以上にしてください");
+  }
+  return units.filter((_, i) => (from === null || i + 1 >= from) && (to === null || i + 1 <= to));
 };
 
 /** 1件を POST /memory へ送る (dry_run も同じ口で予行演習する) */
@@ -120,7 +149,11 @@ export const main = async (): Promise<void> => {
     scopeId: args.scopeId,
   };
   const text = readFileSync(args.file, "utf8");
-  const units = chunkMarkdown(text, { chunkChars: args.chunkChars });
+  const allUnits = chunkMarkdown(text, { chunkChars: args.chunkChars });
+  const units = selectUnits(allUnits, args.fromUnit, args.toUnit);
+  if (units.length === 0) {
+    throw new Error(`単位が選択されませんでした (範囲: ${args.fromUnit}〜${args.toUnit}、全体は ${allUnits.length} 単位)`);
+  }
   const requests = units.map((u) => buildWriteRequest(u, meta));
   const idems = units.map((u) => `ingest:${meta.topic}/${meta.file}@${meta.version}#${u.sectionId}/${u.granularity}/${u.ordinal}`);
 

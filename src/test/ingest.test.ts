@@ -3,11 +3,38 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // 投入器 (0002 §1工程3「投入器」・仕様会議第2回採決の2粒度と版リンク3点組)。
-// DBも埋め込みも不要な純関数の unit 層。
+// DBも埋め込みも不要な純関数の `unit` 層。
 import { describe, expect, it } from "vitest";
 import { chunkMarkdown } from "../ingest/chunker";
+import type { IngestUnit } from "../ingest/chunker";
 import { buildWriteRequest } from "../ingest/build";
-import { parseCliArgs } from "../ingest/cli";
+import { parseCliArgs, selectUnits } from "../ingest/cli";
+
+describe("selectUnits (rate limit 60/h の窓あたり分割)", () => {
+  const unit = (ordinal: number): IngestUnit => ({
+    granularity: "section",
+    sectionId: `sec-${ordinal}`,
+    sectionTitle: `見出し${ordinal}`,
+    ordinal,
+    text: "x",
+  });
+  // ordinal (粒度内番号) とは無関係に、配列の通し番号で選ぶ
+  const units = [unit(7), unit(8), unit(9), unit(10)];
+
+  it("from/to で挟んだ通し番号の範囲だけを返す", () => {
+    expect(selectUnits(units, 2, 3).map((u) => u.ordinal)).toEqual([8, 9]);
+  });
+
+  it("未指定 (null) は全単位を、片側指定は端まで返す", () => {
+    expect(selectUnits(units, null, null)).toHaveLength(4);
+    expect(selectUnits(units, 3, null).map((u) => u.ordinal)).toEqual([9, 10]);
+    expect(selectUnits(units, null, 2).map((u) => u.ordinal)).toEqual([7, 8]);
+  });
+
+  it("to < from はエラー", () => {
+    expect(() => selectUnits(units, 3, 2)).toThrow("to-unit");
+  });
+});
 
 describe("chunkMarkdown (見出し区切り+節内固定長の2粒度)", () => {
   it("見出し区切りの粒度は ## 節ごとに見出し行込みで1単位を出す", () => {
@@ -50,7 +77,7 @@ describe("chunkMarkdown (見出し区切り+節内固定長の2粒度)", () => {
     expect(fixed[0].text).toContain("短い本文。");
   });
 
-  it("同じ見出し文言が繰り返されても sectionId は一意になる", () => {
+  it("同じ見出し文言が繰り返されても `sectionId` は一意になる", () => {
     const md = "## 節A\n\n1回目。\n\n## 節A\n\n2回目。\n";
     const sections = chunkMarkdown(md).filter((u) => u.granularity === "section");
     expect(sections).toHaveLength(2);
@@ -78,7 +105,7 @@ describe("buildWriteRequest (版リンク3点組: 出所・時点・方法)", ()
     scopeId: "memory_api",
   } as const;
 
-  it("POST /memory 形式に組み、出所と時点を evidence の ref に載せる", () => {
+  it("POST /memory 形式に組み、出所と時点を evidence の `ref` に載せる", () => {
     const units = chunkMarkdown("## 節A\n\nA本文。\n");
     const req = buildWriteRequest(units[0], meta);
     expect(req.type).toBe("fact");
@@ -140,5 +167,20 @@ describe("parseCliArgs (投入の自動化の口)", () => {
     const w = parseCliArgs(["a.md", "--topic", "t", "--version", "v", "--write"]);
     expect(w.mode).toBe("write");
     expect(() => parseCliArgs(["a.md", "--topic", "t", "--version", "v", "--chunk-chars", "9999"])).toThrow("chunk-chars");
+  });
+
+  it("from-unit / to-unit を解釈する", () => {
+    const a = parseCliArgs(["a.md", "--topic", "t", "--version", "v", "--from-unit", "2", "--to-unit", "5"]);
+    expect(a.fromUnit).toBe(2);
+    expect(a.toUnit).toBe(5);
+    const b = parseCliArgs(["a.md", "--topic", "t", "--version", "v"]);
+    expect(b.fromUnit).toBe(null);
+    expect(b.toUnit).toBe(null);
+  });
+
+  it("from-unit の下限と to < from と非整数を弾く", () => {
+    expect(() => parseCliArgs(["a.md", "--topic", "t", "--version", "v", "--from-unit", "0"])).toThrow("from-unit");
+    expect(() => parseCliArgs(["a.md", "--topic", "t", "--version", "v", "--from-unit", "2", "--to-unit", "1"])).toThrow("to-unit");
+    expect(() => parseCliArgs(["a.md", "--topic", "t", "--version", "v", "--to-unit", "1.5"])).toThrow("to-unit");
   });
 });
