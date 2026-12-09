@@ -16,7 +16,7 @@ import embedHandler from "../api/embeddings";
 // api/embeddings.ts を /api/embeddings へ自動で載せるが、この素の
 // node:http server はそれを知らない。EMBEDDING_BASE_URL が自hostの
 // /api を指していると /api/embeddings は404になり、検索・書込が全て
-// 500に落ちる (さくら移管cutoverで実測)。。よって /api/embeddings
+// 500に落ちる (さくら移管cutoverで実測)。よって /api/embeddings
 // (と /embeddings) をここで先に横取りしてアダプタへ渡す。
 // 本番 (Vercel) はこのファイルを使わないので影響なし。
 const port = Number(process.env.PORT ?? 3000);
