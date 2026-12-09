@@ -1898,7 +1898,12 @@ export const isIdle = async (now: Date = new Date()): Promise<boolean> => {
 };
 
 const JOB_NAME = "consolidate";
-const scopeKey = (s: { type: string; id: string }) => s.type + "\u0000" + s.id;
+// cursor は job_cursors.cursor (text) に永続化する。PostgreSQL の text は NUL (0x00) を
+// 格納できない (invalid byte sequence for encoding "UTF8": 0x00) ので、旧実装の \u0000 区切りは
+// 中断時に必ず cursor の書込みで落ち、cron は例外を握り潰して unavailable になっていた
+// (2026-12-09 さくらVPS移管の試験で発覚。Vercel 本番も同じ穴)。区切りは US (0x1f) に変える。
+// 文字列比較の全順序は保たれ、旧区切りの cursor 行は一度も書けていないので互換の懸念も無い。
+const scopeKey = (s: { type: string; id: string }) => s.type + "\u001f" + s.id;
 
 // 整理ジョブ: scope 単位に進め、実行時間 (job_budget_ms) か件数 (job_batch) の上限を
 // 超えたら scope の切れ目で中断し、続きの位置を job_cursors に残す (次の待機時間に再開)。

@@ -10,6 +10,7 @@ import {
   buildNextIndex,
   db,
   isIdle,
+  jobCursors,
   memories,
   memoryEmbeddingsNext,
   memoryOps,
@@ -213,5 +214,27 @@ describe("二重索引 (決定15): memory_embeddings_next を別名で引く", (
     } finally {
       if (prev !== undefined) process.env.EMBEDDING_MODEL_NEXT = prev;
     }
+  });
+});
+
+describe("整理ジョブ: 中断と続きの位置 (job_cursors)", () => {
+  it("中断時に cursor を書く。区切りに NUL を含んではならない (PG の text は 0x00 を拒む)", async () => {
+    const t = await tokens();
+    const a = scope("cons-cur-a");
+    const b = scope("cons-cur-b");
+    await write(t.writer, a, "中断検査A", "A の本文。");
+    await write(t.writer, b, "中断検査B", "B の本文。");
+    // 前回実行の cursor が残っていれば掃除する (この検査は先頭から走る前提)
+    await db.delete(jobCursors).where(eq(jobCursors.name, "consolidate"));
+    // budget 0 で必ず最初の scope の後で中断する
+    const r = await runConsolidationJob({ budgetMs: 0 });
+    expect(r.done).toBe(false);
+    expect(r.cursor).not.toBeNull();
+    expect(r.cursor).not.toContain("\u0000");
+    const [row] = await db.select().from(jobCursors).where(eq(jobCursors.name, "consolidate"));
+    expect(row.cursor).toBe(r.cursor);
+    // 次回は続きの位置から再開する
+    const r2 = await runConsolidationJob({ budgetMs: 0 });
+    expect(r2.cursor).not.toBe(r.cursor);
   });
 });
