@@ -10,7 +10,11 @@ import postgres from "postgres";
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("DATABASE_URL is not set");
 
-const clean = (s) => s.replace(/--.*$/gm, "").trim();
+// S8786 (SonarCloud指摘, 2026-12-09): .*$ の正規表現を避け、行ごとに「--」以降を落とす。
+const clean = (s) => s.split("\n").map((ln) => {
+  const at = ln.indexOf("--");
+  return at === -1 ? ln : ln.slice(0, at);
+}).join("\n").trim();
 const statements = readFileSync("sql/001_indexes.sql", "utf8")
   .split(";")
   .map(clean)

@@ -48,7 +48,7 @@ export const chooseConfig = (base: ConfigResult, results: readonly ConfigResult[
     return c.wins > c.losses && c.t.mean > 0 && c.t.p < ALPHA && r.top1 >= base.top1 && r.top3 >= base.top3;
   });
   if (winners.length === 0) return { adopted: base, reason: "no-significant-winner" };
-  const best = winners.reduce((a, b) => (rrMean(b) > rrMean(a) ? b : a));
+  const best = winners.reduce((a, b) => (rrMean(b) > rrMean(a) ? b : a), winners[0]);
   return { adopted: best, reason: "significant" };
 };
 

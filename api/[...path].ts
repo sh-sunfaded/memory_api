@@ -492,6 +492,14 @@ export const checkAndIncr = async (subject: string, limitPerHour: number) => {
 // 埋め込みはOpenAI互換 /embeddings への fetch のみ。モデル名はenvで固定（混在禁止, 仕様書 §3.5）
 export type EmbeddingResult = { embedding: number[]; model: string }
 
+// S8786 (SonarCloud指摘, 2026-12-09): /\/+$/ はバックトラッキングが超線形になるので、
+// 末尾スラッシュの除去は正規表現なしの後ろ走査で行う。
+const stripTrailingSlashes = (s: string): string => {
+  let end = s.length;
+  while (end > 0 && s[end - 1] === "/") end -= 1;
+  return s.slice(0, end);
+};
+
 export const embed = async (text: string): Promise<EmbeddingResult> => {
   const base = process.env.EMBEDDING_BASE_URL;
   const key = process.env.EMBEDDING_API_KEY;
@@ -500,7 +508,7 @@ export const embed = async (text: string): Promise<EmbeddingResult> => {
     throw new Error("EMBEDDING_BASE_URL / EMBEDDING_API_KEY / EMBEDDING_MODEL が未設定");
   }
   // N-6, 2026-11-23: さくら常駐でも必ず返る窓。既定15秒、envで延長可。
-  const res = await fetch(base.replace(/\/+$/, "") + "/embeddings", {
+  const res = await fetch(stripTrailingSlashes(base) + "/embeddings", {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer " + key },
     body: JSON.stringify({ model, input: text.slice(0, 30000) }),
@@ -529,7 +537,7 @@ export const embedNext = async (text: string): Promise<EmbeddingResult> => {
   const base = process.env.EMBEDDING_BASE_URL_NEXT || process.env.EMBEDDING_BASE_URL;
   const key = process.env.EMBEDDING_API_KEY_NEXT || process.env.EMBEDDING_API_KEY;
   if (!base || !key) throw new Error("EMBEDDING_BASE_URL(_NEXT) / EMBEDDING_API_KEY(_NEXT) が未設定");
-  const res = await fetch(base.replace(/\/+$/, "") + "/embeddings", {
+  const res = await fetch(stripTrailingSlashes(base) + "/embeddings", {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer " + key },
     body: JSON.stringify({ model, input: text.slice(0, 30000) }),

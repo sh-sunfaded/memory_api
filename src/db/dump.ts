@@ -82,4 +82,5 @@ const main = async () => {
   console.log("memories with revisions:", perMemory.size);
   process.exit(0);
 }
-main();
+// S9383 (SonarCloud指摘, 2026-12-09): 浮きPromiseはvoid演算子で明示無視。
+void main();

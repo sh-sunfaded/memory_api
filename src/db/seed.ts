@@ -31,4 +31,5 @@ const main = async () => {
   console.log("done. ok=" + ok + " fail=" + fail);
   process.exit(0);
 }
-main();
+// S9383 (SonarCloud指摘, 2026-12-09): 浮きPromiseはvoid演算子で明示無視。
+void main();

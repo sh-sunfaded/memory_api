@@ -77,10 +77,12 @@ const splitSections = (text: string): Section[] => {
   let bodyLines: string[] = [];
 
   for (const line of lines) {
-    const m = /^##[ \t]+(.*)$/.exec(line);
-    if (m !== null) {
+    // S8786 (SonarCloud指摘, 2026-12-09): /^##[ \t]+(.*)$/ はバックトラッキングが
+    // 超線形になるため、前置き判定で同じ意味 (## + 空白1字以上) を保つ。
+    const headingMatch = line.startsWith("## ") || line.startsWith("##\t");
+    if (headingMatch) {
       if (currentHeading !== "") add(sections, currentTitle, currentHeading, bodyLines);
-      currentTitle = m[1].trim();
+      currentTitle = line.slice(3).trim();
       currentHeading = line.trimEnd();
       bodyLines = [];
     } else if (currentHeading === "") {

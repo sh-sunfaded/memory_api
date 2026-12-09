@@ -20,4 +20,5 @@ const main = async () => {
   console.log("token created (shown once): " + secret);
   process.exit(0);
 }
-main();
+// S9383 (SonarCloud指摘, 2026-12-09): 浮きPromiseはvoid演算子で明示無視。
+void main();

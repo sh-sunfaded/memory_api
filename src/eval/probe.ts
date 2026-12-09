@@ -35,12 +35,19 @@ const loadGolden = async (): Promise<QRow[]> =>
   parseGoldenCsv(await readFile(new URL("../../data/golden.csv", import.meta.url), "utf8"))
     .map((r) => ({ q: r.q, expected: r.expected }));
 
+// S8786 (SonarCloud指摘, 2026-12-09): 末尾スラッシュの除去は正規表現なしの後ろ走査で行う。
+const stripTrailingSlashes = (s: string): string => {
+  let end = s.length;
+  while (end > 0 && s[end - 1] === "/") end -= 1;
+  return s.slice(0, end);
+};
+
 // 対象エンドポイントへの1回の埋め込み呼び出し(exact 1 request)
 const probeEmbed = async (
   texts: string[], baseUrl: string, apiKey: string, model: string,
 ): Promise<{ vecs: number[][]; ms: number; status: number }> => {
   const t0 = performance.now();
-  const res = await fetch(baseUrl.replace(/\/+$/, "") + "/embeddings", {
+  const res = await fetch(stripTrailingSlashes(baseUrl) + "/embeddings", {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer " + apiKey },
     body: JSON.stringify({ model, input: texts }),
@@ -181,4 +188,5 @@ const main = async () => {
   }
   process.exit(0);
 }
-main();
+// S9383 (SonarCloud指摘, 2026-12-09): 浮きPromiseはvoid演算子で明示無視。
+void main();

@@ -26,7 +26,8 @@ const server = createServer((req: any, res: any) => {
     void embedHandler(req, res);
     return;
   }
-  handler(req, res);
+  // S9383 (SonarCloud指摘, 2026-12-09): 浮きPromiseはvoid演算子で明示無視。
+  void handler(req, res);
 });
 server.listen(port, () => {
   console.log("memory_api dev -> http://localhost:" + port + "/healthz");

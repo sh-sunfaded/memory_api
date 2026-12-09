@@ -47,9 +47,9 @@ const main = async () => {
   // 最良 (RR 最大) 構成と現行の比較。必要問い数は「現行との差 (RR@10 平均差の絶対値) が
   // 最も大きい構成」の差の sd から逆算する (最良が現行自身だと sd=0 で情報が無いため)
   const vs = (r: ConfigResult) => comparePaired(r.outcomes, base.outcomes);
-  const best = results.reduce((a, b) => (vs(b).rr.a > vs(a).rr.a ? b : a));
+  const best = results.reduce((a, b) => (vs(b).rr.a > vs(a).rr.a ? b : a), results[0]);
   const vsBest = vs(best);
-  const far = results.reduce((a, b) => (Math.abs(vs(b).t.mean) > Math.abs(vs(a).t.mean) ? b : a));
+  const far = results.reduce((a, b) => (Math.abs(vs(b).t.mean) > Math.abs(vs(a).t.mean) ? b : a), results[0]);
   const vsFar = vs(far);
   const cmpAll = results.slice(1).map((r) => {
     const c = comparePaired(r.outcomes, base.outcomes);

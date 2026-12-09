@@ -130,6 +130,13 @@ const asciiOrHash = (s: string): string =>
 export const buildIdem = (meta: IngestMeta, u: IngestUnit): string =>
   `ingest:${asciiOrHash(meta.topic)}/${asciiOrHash(meta.file)}@${asciiOrHash(meta.version)}#${asciiOrHash(u.sectionId)}/${u.granularity}/${u.ordinal}`;
 
+// S8786 (SonarCloud指摘, 2026-12-09): 末尾スラッシュの除去は正規表現なしの後ろ走査で行う。
+const stripTrailingSlashes = (s: string): string => {
+  let end = s.length;
+  while (end > 0 && s[end - 1] === "/") end -= 1;
+  return s.slice(0, end);
+};
+
 /** 1件を POST /memory へ送る (dry_run も同じ口で予行演習する。confirm は類似409を承知で通す) */
 const postMemory = async (
   baseUrl: string,
@@ -139,7 +146,17 @@ const postMemory = async (
   dryRun: boolean,
   confirm: boolean,
 ): Promise<unknown> => {
-  const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/memory`, {
+  // S8703 (SonarCloud指摘, 2026-12-09): 投入先はCLI引数由来なので http/https に限る。
+  let target: URL;
+  try {
+    target = new URL(baseUrl);
+  } catch {
+    throw new Error(`--base-url がURLとして解析できません: ${baseUrl}`);
+  }
+  if (target.protocol !== "http:" && target.protocol !== "https:") {
+    throw new Error(`--base-url は http/https である必要があります: ${target.protocol}`);
+  }
+  const res = await fetch(`${stripTrailingSlashes(baseUrl)}/memory`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
