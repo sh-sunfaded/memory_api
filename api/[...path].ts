@@ -54,12 +54,15 @@ export const vector1536 = customType<{ data: number[]; driverData: string }>({
   fromDriver(value: string): number[] { return JSON.parse(value); },
 });
 
-// pgvector(2560) (0005 会議決定15・2026-12-10): 次索引の列。Qwen3-Embedding-4B-FP16 は
+// pgvector halfvec(2560) (0005 会議決定15・2026-12-10): 次索引の列。Qwen3-Embedding-4B-FP16 は
 // dimensions (MRL) 指定を無視して 2560 次元固定で返す (2026-12-10 probe 実測) ため、
-// 次元分岐は「Qwen3 + vector(2560)」で確定した。旧索引 (memories.embedding) は
-// Gemini の vector(1536) のまま (main = Gemini型・マージ禁止と同じ二重構成)。
-export const vector2560 = customType<{ data: number[]; driverData: string }>({
-  dataType() { return "vector(2560)"; },
+// 次元分岐は「Qwen3 + 2560次元」で確定した。pgvector は vector 型の HNSW 索引を
+// 2000 次元までしか作れない (CI 実測 54000・hint「Use halfvec or binary quantization」)
+// ので、次索引は halfvec(2560) (fp16) + halfvec_cosine_ops で組む。コサイン距離への
+// 影響は fp16 の丸めのみ。旧索引 (memories.embedding) は Gemini の vector(1536) のまま
+// (main = Gemini型・マージ禁止と同じ二重構成)。
+export const halfvec2560 = customType<{ data: number[]; driverData: string }>({
+  dataType() { return "halfvec(2560)"; },
   toDriver(value: number[]) { return JSON.stringify(value); },
   fromDriver(value: string): number[] { return JSON.parse(value); },
 });
@@ -192,11 +195,12 @@ export const memorySalience = pgTable("memory_salience", {
 
 // 二重索引 (決定15): 差し替え先の埋め込み模型で作る別名の索引。表ごとに模型は1つ
 // (混在禁止)。旧索引 (memories.embedding) はそのまま残し、切替は INDEX_SWITCH の定数。
-// 次索引の列は vector(2560) (0005 決定15: Qwen3-Embedding-4B-FP16 の素の次元)。
+// 次索引の列は halfvec(2560) (0005 決定15: Qwen3-Embedding-4B-FP16 の素の次元が
+// vector 型のHNSW上限2000を超えるため、pgvector公式の半精度経路で格納する)。
 export const memoryEmbeddingsNext = pgTable("memory_embeddings_next", {
   memoryId: uuid("memory_id").primaryKey(),
   model: text("model").notNull(),
-  embedding: vector2560("embedding").notNull(),
+  embedding: halfvec2560("embedding").notNull(),
   builtAt: timestamp("built_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
 });
 
@@ -550,7 +554,7 @@ export const embedNext = async (text: string): Promise<EmbeddingResult> => {
   if (!base || !key) throw new Error("EMBEDDING_BASE_URL(_NEXT) / EMBEDDING_API_KEY(_NEXT) が未設定");
   // 0005 §4 (後段・会議決定15): 次索引の模型は Qwen3-Embedding-4B-FP16 で、dimensions
   // (MRL) 指定を無視して 2560 次元固定で返す (2026-12-10 probe 実測)。次索引の列は
-  // vector(2560) 固定なので、応答は 2560 次元だけで通す。EMBEDDING_DIMENSIONS_NEXT は
+  // halfvec(2560) 固定なので、応答は 2560 次元だけで通す。EMBEDDING_DIMENSIONS_NEXT は
   // embeddingsリクエストの dimensions 指定 (既定 2560。MRL 実測用に上書きできるが、
   // 応答が 2560 次元でなければ下の検査か DB 側の制約で落ちる)。
   const dims = Number(process.env.EMBEDDING_DIMENSIONS_NEXT ?? "2560");
@@ -1714,6 +1718,14 @@ export const searchCandidates = async (p: SearchInput, q: string = p.q, index: I
   const lists = await vectorScanOn(db, async (tx) => {
     const out = [];
     for (const lc of listConds) {
+      // 次索引の列は halfvec(2560) (0005 決定15) なので、比較対象のキャストも索引に
+      // 合わせる (halfvec <=> vector の演算子は無い。primary は従来どおり vector)。
+      const simExpr = index === "next"
+        ? sql<number>`1 - (${emb} <=> ${vecJson}::halfvec)`
+        : sql<number>`1 - (${emb} <=> ${vecJson}::vector)`;
+      const orderExpr = index === "next"
+        ? sql`${emb} <=> ${vecJson}::halfvec`
+        : sql`${emb} <=> ${vecJson}::vector`;
       const base = tx.select({
         id: memories.id,
         type: memories.type,
@@ -1727,14 +1739,14 @@ export const searchCandidates = async (p: SearchInput, q: string = p.q, index: I
         createdAt: memories.createdAt,
         updatedAt: memories.updatedAt,
         tags: memories.tags,
-        similarity: sql<number>`1 - (${emb} <=> ${vecJson}::vector)`,
+        similarity: simExpr,
       }).from(memories).$dynamic();
       const joined = index === "next"
         ? base.innerJoin(memoryEmbeddingsNext, eq(memoryEmbeddingsNext.memoryId, memories.id))
         : base;
       out.push(await joined
         .where(and(...conds, lc))
-        .orderBy(sql`${emb} <=> ${vecJson}::vector`)
+        .orderBy(orderExpr)
         .limit(perList));
     }
     return out;
