@@ -129,7 +129,7 @@ describe("rewriteQueryLlm (0005 §2): LLM言い換えの契約", () => {
   });
 });
 
-describe("embedNext: EMBEDDING_DIMENSIONS_NEXT (0005 §3・後段の前倒し)", () => {
+describe("embedNext: EMBEDDING_DIMENSIONS_NEXT (0005 §4・決定15: Qwen3 2560次元固定)", () => {
   const vec = (n: number) => Array.from({ length: n }, (_, i) => (i % 7) / 7);
   const env = {
     EMBEDDING_MODEL_NEXT: "preview/Qwen3-Embedding-4B-FP16",
@@ -138,30 +138,30 @@ describe("embedNext: EMBEDDING_DIMENSIONS_NEXT (0005 §3・後段の前倒し)",
   };
 
   it("設定時は embeddings リクエストに dimensions を載せる", async () => {
-    const { value, calls } = await withEnv({ ...env, EMBEDDING_DIMENSIONS_NEXT: "1536" }, async () => withFetch(
-      async () => jsonRes(200, { data: [{ embedding: vec(1536) }] }),
+    const { value, calls } = await withEnv({ ...env, EMBEDDING_DIMENSIONS_NEXT: "2560" }, async () => withFetch(
+      async () => jsonRes(200, { data: [{ embedding: vec(2560) }] }),
       async () => embedNext("本文"),
     ));
     expect(value?.model).toBe("preview/Qwen3-Embedding-4B-FP16");
     expect(calls[0].url).toBe("https://emb.example/v1/embeddings");
     const body = JSON.parse(String(calls[0].init.body));
-    expect(body.dimensions).toBe(1536);
+    expect(body.dimensions).toBe(2560);
   });
 
-  it("未設定時は dimensions を載せない", async () => {
+  it("未設定時は既定 2560 を載せる (次索引の列 vector(2560) と揃う)", async () => {
     const { calls } = await withEnv(env, async () => withFetch(
-      async () => jsonRes(200, { data: [{ embedding: vec(1536) }] }),
+      async () => jsonRes(200, { data: [{ embedding: vec(2560) }] }),
       async () => embedNext("本文"),
     ));
     const body = JSON.parse(String(calls[0].init.body));
-    expect(body.dimensions).toBeUndefined();
+    expect(body.dimensions).toBe(2560);
   });
 
-  it("次元が 1536 でない応答は落ちる (dimensions を無視する模型の選別)", async () => {
-    const { value } = await withEnv({ ...env, EMBEDDING_DIMENSIONS_NEXT: "1536" }, async () => withFetch(
+  it("次元が 2560 でない応答は落ちる (dimensions を無視する模型の選別)", async () => {
+    const { value } = await withEnv({ ...env, EMBEDDING_DIMENSIONS_NEXT: "2560" }, async () => withFetch(
       async () => jsonRes(200, { data: [{ embedding: vec(1024) }] }),
       async () => embedNext("本文").catch((e: Error) => e.message),
     ));
-    expect(String(value)).toMatch(/1536/);
+    expect(String(value)).toMatch(/2560/);
   });
 });
