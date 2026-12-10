@@ -57,7 +57,7 @@ PostgreSQL は VPS 上のものでも Neon でも手順は同じです（詳し�
 ## 使っている技術
 
 - **API**: TypeScript + Hono（ADR-0011）。入力チェックと型定義は zod に一本化しています。サーバー本体は `api/[...path].ts` の1ファイルに収まっていて、ほかに依存しません（ADR-0007）
-- **データベース**: PostgreSQL + pgvector。本番は VPS 上の PostgreSQL 18 です。ORM は drizzle で、主なテーブルは memories, memory_revisions, api_tokens, idempotency_keys, ratelimits, reference_logs と補助テーブル5つ。ベクトルは `vector(1536)` で固定しています
+- **データベース**: PostgreSQL + pgvector。本番は VPS 上の PostgreSQL 18 です。ORM は drizzle で、主なテーブルは memories, memory_revisions, api_tokens, idempotency_keys, ratelimits, reference_logs と補助テーブル5つ。ベクトルは `vector(1536)` で固定しています（モデル比較用の次索引 `memory_embeddings_next` は `vector(2560)`・0005決定15）
 - **本番ホスト**: さくらのVPS 1GB。API は systemd のサービスとして常駐し、落ちても自動で再起動します。定期処理は systemd timer 3本（毎時の掃除、10分ごとの統合、毎日の監査）。HTTPS は Caddy 2.11 が受け持ち、DuckDNS のサブドメインに証明書を自動で発行・更新しています
 - **旧ホスト**: Vercel（Node Functions、cron 2本）。GitHub 連携でのデプロイのみ使います（[Vercel へのデプロイ](#vercel-へのデプロイ旧構成)）
 - **埋め込み**: Gemini の `gemini-embedding-001` を使い、`api/embeddings.ts` のアダプタで1536次元に縮めて OpenAI 互換の形式で返しています（ADR-0007）。モデル比較用の2つ目の索引は `EMBEDDING_BASE_URL_NEXT` などの別の環境変数で設定します
@@ -154,7 +154,7 @@ URL: **https://memoryapi-o9h1.vercel.app**（project: `apps-builder-lab/memory_a
 - **表記ゆれの補正**: 2026-12-09 から標準で有効です。`QUERY_NORMALIZE=off` で止められます
 - **ヒットしなかったときの再検索（現在はルールベース）**: 結果が0件、または最上位の類似度が0.55未満のとき、質問文から助詞や「〜とは？」のような定型句を取り除いて検索し直し、元の結果と RRF でまとめます。`QUERY_REWRITE=on` で有効になります（標準では無効）
 - **再検索の第2段（LLM による言い換え）**: 同じ発火条件（0件、または最上位の類似度が0.55未満）のとき、OpenAI 互換の Chat Completions に問いだけを送り、言い換えた語列でもう一度検索します。元の結果・ルールベースの結果・LLM の結果を RRF でまとめます。`QUERY_REWRITE_LLM=on` で有効化（標準では無効）。接続先は `REWRITE_LLM_BASE_URL` / `REWRITE_LLM_API_KEY` / `REWRITE_LLM_MODEL`（既定はさくらのAI Engine `https://api.ai.sakura.ad.jp/v1` と `gpt-oss-120b`）、応答待ち上限は `REWRITE_LLM_TIMEOUT_MS`（既定 5000ms）です。タイムアウト・レート制限・空応答・壊れた応答のときは、この段が無かったものとして扱い、検索全体は落としません
-- **2つの索引による比較**: 埋め込みモデルを差し替える前に比べられるよう、`EMBEDDING_BASE_URL_NEXT` / `EMBEDDING_API_KEY_NEXT` / `EMBEDDING_MODEL_NEXT` と、もうひとつの索引（`memory_embeddings_next`、HNSW 付き）を用意しています。新モデルの埋め込み次元は `EMBEDDING_DIMENSIONS_NEXT` で指定できます（スキーマは `vector(1536)` 固定のため、現行では 1536 のみ。MRL による次元削減の可否は `src/eval/probe.ts` の `PROBE_DIMENSIONS` で実測します）。`npm run reindex` で新しい索引に全件を埋め込み直し、`npm run eval:compare` で今の索引と比べます。有意に良ければ `INDEX_SWITCH.active` を `next` に切り替え、戻すときは `primary` に戻すだけです
+- **2つの索引による比較**: 埋め込みモデルを差し替える前に比べられるよう、`EMBEDDING_BASE_URL_NEXT` / `EMBEDDING_API_KEY_NEXT` / `EMBEDDING_MODEL_NEXT` と、もうひとつの索引（`memory_embeddings_next`、HNSW 付き）を用意しています。次索引の列は `vector(2560)` 固定です（0005決定15。`preview/Qwen3-Embedding-4B-FP16` は `dimensions` 指定を無視して2560次元を返す実測のため。embeddingsリクエストの `dimensions` は `EMBEDDING_DIMENSIONS_NEXT`（既定2560）で、MRL 可否は `src/eval/probe.ts` の `PROBE_DIMENSIONS` で実測できます）。`npm run reindex` で新しい索引に全件を埋め込み直し、`npm run eval:compare` で今の索引と比べます。有意に良ければ `INDEX_SWITCH.active` を `next` に切り替え、戻すときは `primary` に戻すだけです
 - **記憶の整理（提案まで。適用は人が判断）**: `/cron/consolidate` が「この記憶はまとめられそう」「これは忘れてよさそう」という提案を作ります。一覧・適用・却下は管理者が `GET /admin/ops`、`POST /admin/ops/:id/apply`、`POST /admin/ops/:id/dismiss` で行います
 - **較正・観察用のツール**: `npm run calibrate`（重みの総当たり）、`simdistr`（類似度の分布）、`probe`（移行前の事前チェック）、`ops:window`（整理提案の確認）
 

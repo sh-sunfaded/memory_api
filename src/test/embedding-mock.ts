@@ -12,11 +12,14 @@ import { createServer, type Server } from "node:http";
 
 const DIM = 1536;
 
-export const mockEmbedding = (text: string): number[] => {
+// 次索引 (0005 決定15) の列は vector(2560)。embedNext は既定で embeddingsリクエストに
+// dimensions を乗せるので、モックは body.dimensions の指定があればその次元で返す
+// (未指定なら従来どおり 1536。旧索引の経路検査は変わらない)。
+export const mockEmbedding = (text: string, dim: number = DIM): number[] => {
   const out: number[] = [];
   let seed = createHash("sha256").update(text).digest();
-  while (out.length < DIM) {
-    for (let i = 0; i + 1 < seed.length && out.length < DIM; i += 2) {
+  while (out.length < dim) {
+    for (let i = 0; i + 1 < seed.length && out.length < dim; i += 2) {
       out.push((((seed[i] << 8) | seed[i + 1]) / 65535) * 2 - 1);
     }
     seed = createHash("sha256").update(seed).digest();
@@ -38,9 +41,11 @@ export const startMockEmbeddings = async (): Promise<{ url: string; close(): Pro
         if (req.method !== "POST" || !(req.url ?? "").includes("/embeddings")) {
           throw new Error("not an embeddings request");
         }
-        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { input?: string | string[] };
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { input?: string | string[]; dimensions?: number };
         const inputs = Array.isArray(body.input) ? body.input.map(String) : [String(body.input ?? "")];
-        const data = inputs.map((t, i) => ({ object: "embedding", index: i, embedding: mockEmbedding(t) }));
+        const reqDim = Number(body.dimensions);
+        const dim = Number.isFinite(reqDim) && reqDim > 0 ? reqDim : DIM;
+        const data = inputs.map((t, i) => ({ object: "embedding", index: i, embedding: mockEmbedding(t, dim) }));
         const payload = JSON.stringify({
           object: "list",
           model: "mock-embedding",

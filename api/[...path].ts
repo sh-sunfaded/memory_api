@@ -54,6 +54,16 @@ export const vector1536 = customType<{ data: number[]; driverData: string }>({
   fromDriver(value: string): number[] { return JSON.parse(value); },
 });
 
+// pgvector(2560) (0005 会議決定15・2026-12-10): 次索引の列。Qwen3-Embedding-4B-FP16 は
+// dimensions (MRL) 指定を無視して 2560 次元固定で返す (2026-12-10 probe 実測) ため、
+// 次元分岐は「Qwen3 + vector(2560)」で確定した。旧索引 (memories.embedding) は
+// Gemini の vector(1536) のまま (main = Gemini型・マージ禁止と同じ二重構成)。
+export const vector2560 = customType<{ data: number[]; driverData: string }>({
+  dataType() { return "vector(2560)"; },
+  toDriver(value: number[]) { return JSON.stringify(value); },
+  fromDriver(value: string): number[] { return JSON.parse(value); },
+});
+
 export type EvidenceItem = { kind: string; ref: string; quote?: string }
 
 export const memoryType = pgEnum("memory_type", ["decision", "fact", "constraint", "preference", "todo"]);
@@ -182,10 +192,11 @@ export const memorySalience = pgTable("memory_salience", {
 
 // 二重索引 (決定15): 差し替え先の埋め込み模型で作る別名の索引。表ごとに模型は1つ
 // (混在禁止)。旧索引 (memories.embedding) はそのまま残し、切替は INDEX_SWITCH の定数。
+// 次索引の列は vector(2560) (0005 決定15: Qwen3-Embedding-4B-FP16 の素の次元)。
 export const memoryEmbeddingsNext = pgTable("memory_embeddings_next", {
   memoryId: uuid("memory_id").primaryKey(),
   model: text("model").notNull(),
-  embedding: vector1536("embedding").notNull(),
+  embedding: vector2560("embedding").notNull(),
   builtAt: timestamp("built_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
 });
 
@@ -537,10 +548,12 @@ export const embedNext = async (text: string): Promise<EmbeddingResult> => {
   const base = process.env.EMBEDDING_BASE_URL_NEXT || process.env.EMBEDDING_BASE_URL;
   const key = process.env.EMBEDDING_API_KEY_NEXT || process.env.EMBEDDING_API_KEY;
   if (!base || !key) throw new Error("EMBEDDING_BASE_URL(_NEXT) / EMBEDDING_API_KEY(_NEXT) が未設定");
-  // 0005 §3 (後段の前倒し): MRL 対応モデルへの dimensions 指定。次索引の列は
-  // vector(1536) 固定なので、指定できる値は 1536 だけ (それ以外は下の次元検査か
-  // DB 側の制約で落ちる)。dimensions を無視して素の次元を返す模型はここで選別できる。
-  const dims = Number(process.env.EMBEDDING_DIMENSIONS_NEXT ?? "0");
+  // 0005 §4 (後段・会議決定15): 次索引の模型は Qwen3-Embedding-4B-FP16 で、dimensions
+  // (MRL) 指定を無視して 2560 次元固定で返す (2026-12-10 probe 実測)。次索引の列は
+  // vector(2560) 固定なので、応答は 2560 次元だけで通す。EMBEDDING_DIMENSIONS_NEXT は
+  // embeddingsリクエストの dimensions 指定 (既定 2560。MRL 実測用に上書きできるが、
+  // 応答が 2560 次元でなければ下の検査か DB 側の制約で落ちる)。
+  const dims = Number(process.env.EMBEDDING_DIMENSIONS_NEXT ?? "2560");
   const payload: Record<string, unknown> = { model, input: text.slice(0, 30000) };
   if (dims > 0) payload.dimensions = dims;
   const res = await fetch(stripTrailingSlashes(base) + "/embeddings", {
@@ -553,7 +566,7 @@ export const embedNext = async (text: string): Promise<EmbeddingResult> => {
   const json = (await res.json()) as { data: { embedding: number[] }[] };
   const embedding = json.data[0]?.embedding;
   if (!embedding) throw new Error("embedding (next) failed: empty response");
-  if (embedding.length !== 1536) throw new Error("embedding (next) の次元が 1536 でない: " + embedding.length);
+  if (embedding.length !== 2560) throw new Error("embedding (next) の次元が 2560 でない: " + embedding.length);
   return { embedding, model };
 };
 

@@ -196,10 +196,12 @@ describe("二重索引 (決定15): memory_embeddings_next を別名で引く", (
       const prim = await searchMemories(p.data);
       expect(prim.index).toBe("primary");
       expect(prim.results.map((r) => r.id).sort()).toEqual([a, b].sort());
-      // next 行の埋め込みは next モデルで作られている (モックは同じ値を返す)
+      // next 行の埋め込みは next モデルで作られている (モックは同じ値を返す)。
+      // 次索引の列は vector(2560) (0005 決定15) なので、embedNext は既定で
+      // dimensions=2560 を乗せ、モックも 2560 次元で返す。
       const [row] = await db.select().from(memoryEmbeddingsNext).where(eq(memoryEmbeddingsNext.memoryId, a));
       expect(row.model).toBe("mock-next");
-      expect(row.embedding).toEqual(mockEmbedding("次索引の記憶A\nA の本文。").map((x) => expect.closeTo(x, 5)));
+      expect(row.embedding).toEqual(mockEmbedding("次索引の記憶A\nA の本文。", 2560).map((x) => expect.closeTo(x, 5)));
     } finally {
       if (prev === undefined) delete process.env.EMBEDDING_MODEL_NEXT; else process.env.EMBEDDING_MODEL_NEXT = prev;
     }

@@ -14,7 +14,7 @@
 | endpoint | `https://api.ai.sakura.ad.jp` |
 | 互換 | OpenAI互換 (`/v1/chat/completions`・`/v1/embeddings`) + Anthropic互換 (Messages) |
 | 無償枠 | Chat 3,000リクエスト/月、Embeddings 10,000リクエスト/月。超過は課金されずレート制限のみ |
-| 埋め込みモデル | `multilingual-e5-large` (既定・1024次元固定) / `preview/Qwen3-Embedding-4B-FP16` (`dimensions`指定の可否は実測待ち) |
+| 埋め込みモデル | `multilingual-e5-large` (既定・1024次元固定) / `preview/Qwen3-Embedding-4B-FP16` (2560次元固定・`dimensions`指定は無視される。2026-12-10 probe実測) |
 | Chatモデル | `gpt-oss-120b` ほか (無償プラン申込・アカウントトークン発行は2026-12-10完了、`gpt-oss-120b` のchat completions 動作をcurl実測済み) |
 | 開始要件 | さくらのクラウドプロジェクト、電話認証、アカウントトークン (ID:シークレット形式、再表示不可) |
 | その他 | プロンプトキャッシュ非対応、Zero Data Retention (入力は学習・保存されない) |
@@ -44,9 +44,10 @@
 | 10 | 検収 | (a) unit: LLM clientの契約テスト (mock fetch)、可変長RRF融合の順位テスト。(b) golden 30問: `QUERY_REWRITE_LLM` on/offの縮小ペア比較 + 救済率 + latency。(c) 本番 (さくら): env設定、再起動、1発試験、journal確認 |
 | 11 | 後段の着手 | 前倒し。設計書v0.1の「着手はコンテスト後」を本人が改め、後段の実測口 (`EMBEDDING_DIMENSIONS_NEXT`・`PROBE_DIMENSIONS`) を今回の実装に含める。`INDEX_SWITCH` の切替そのものはprobe実測後 |
 | 14 | LLM契約の実測調整 | 2026-12-10のさくら実測 (gpt-oss-120b): reasoningトークンがmax_tokensを食い潰し、128ではcontentがnull・finish_reason lengthで語列が返らない (Test C)。`reasoning_effort: "low"` で0.53s・completion 52 tokenの語列1行が成立 (Test D)。`max_tokens: 512` + `reasoning_effort: "low"` を採用 (askで本人確定「推奨案で」・2026-12-10)。messagesはsystem指示1件+問い1件 |
+| 15 | 次元分岐 (後段の模型と次元) | **案1 = `preview/Qwen3-Embedding-4B-FP16` + `vector(2560)` 移行** (askで本人確定・2026-12-10)。probe実測 (2026-12-10): `dimensions` (MRL) 指定は無視され2560次元固定・対象空間で top-1 27/30・top-3 30/30 (probeは先頭100件の記憶の中での当て)・埋め込みlatency p50 235ms/p95 417ms。1536次元維持 (schema無変更) の道は消滅。次索引 `memory_embeddings_next` の列を `vector(2560)` へ変更し、移行SQL (`sql/002_next_vector_2560.sql`) → `EMBEDDING_*_NEXT` でQwen3を設定 → `npm run reindex` → `npm run eval:compare` → 有意なら `INDEX_SWITCH.active = "next"` の手順で切替える。`INDEX_SWITCH` は比較が終わるまで `"primary"` のまま |
 
 - 未決 (2026-12-10解消): AI Engine申込・トークン発行は完了。本人が基盤モデル無償プランへ申込・アカウントトークン `<UUID>:<シークレット>` を発行した (トークンはVPSのenvのみ・repoに載せない)。
-- 実測待ち: VPSからchat 1発のlatency、`Qwen3-Embedding-4B` の`dimensions` (MRL) 対応と次元、golden on/off比較、本番1発試験 (`gpt-oss-120b` のchat completions 動作は2026-12-10にcurl実測済み・reasoning_effort lowで0.53s)。
+- 実測待ち: VPSからchat 1発のlatency、本番1発試験 (Chat側の実測は2026-12-10に大半が完了: `gpt-oss-120b` 動作確認・Test C/D・golden on/off比較 (点数同値・auto発火0/30)・`Qwen3-Embedding-4B` のprobe実測 (2560次元固定・dimensions無視) )。
 
 ## 3. 前段: 書き直し第二段 (LLM言い換え) の実装仕様
 
@@ -58,22 +59,23 @@
 - **応答契約** (後方互換): `rewrite: { enabled: mode!==false||llmOn, triggered, reason, q: rq??llmQ, source: rq?"rule":llmQ?"llm":null, llm_q }`。per-item `profile.rewrite: { fused: true, q, source }` (sourceは「この記憶を拾った段」、元の結果のみはnull)。
 - **非目標**: goldenの期待側・索引側の書き換え (0004決定19と同じ境界)、AI EngineのRAG API (有償・チャンク課金)、音声系。
 
-## 4. 後段: 埋め込みのAI Engine移行 (実測口)
+## 4. 後段: 埋め込みのAI Engine移行 (決定15で移行へ確定)
 
-骨格は既存の二重索引 (0004決定15) が担う。今回の実装で実測口を2つ用意する。
+骨格は既存の二重索引 (0004決定15) が担う。実測口2つ (下記) を経て、probe実測の結果を受けて会議決定15 (2026-12-10) で **Qwen3 + `vector(2560)` への移行** が確定した。
 
-1. `embedNext` が `EMBEDDING_DIMENSIONS_NEXT` (設定時、embeddingsリクエストのbodyへ `dimensions`) を通す。応答は1536次元固定検査のまま (schema `vector(1536)` と突き合わせるため)。
+1. `embedNext` は embeddingsリクエストのbodyへ `dimensions` を乗せる (既定 2560・`EMBEDDING_DIMENSIONS_NEXT` で上書き可)。応答は2560次元固定検査 (次索引の列 `vector(2560)` と突き合わせるため)。
 2. `src/eval/probe.ts` が `PROBE_DIMENSIONS` (設定時、probeのembeddingsリクエストへ `dimensions`) でMRL可否を実測する。reportに `dimensions_requested`・`dims_requested`・`dims_match_requested` を加え、console出力に「採用 (MRL対応) / 無視された」を出す。
 
-手順 (案・probe実測後):
+手順 (決定15・確定):
 
-1. AI Engine embeddings の1発実測 (`PROBE_DIMENSIONS` で次元と`dimensions`の可否)。
-2. `EMBEDDING_*_NEXT` へ AI Engine を設定。
-3. `npm run reindex` で `memory_embeddings_next` へ全再埋め込み。
-4. `npm run eval:compare` で primary vs next を縮小ペア比較。
-5. 有意に勝つなら `INDEX_SWITCH.active = "next"`。巻き戻しは `"primary"` へ戻すのみ。
+1. ~~AI Engine embeddings の1発実測~~ (2026-12-10完了: 2560次元固定・`dimensions` 無視)。
+2. 既存DBへ `sql/002_next_vector_2560.sql` (次索引の列を `vector(2560)` へ作り直す。本番への drizzle-kit push は禁止なので手動SQL)。新規に `drizzle-kit push` で作る環境は最初から `vector(2560)`。
+3. `EMBEDDING_*_NEXT` へ AI Engine を設定 (BASE_URL=`https://api.ai.sakura.ad.jp/v1`・MODEL=`preview/Qwen3-Embedding-4B-FP16`)。
+4. `npm run reindex -- --model preview/Qwen3-Embedding-4B-FP16 --write` で `memory_embeddings_next` へ全再埋め込み。
+5. `npm run eval:compare` で primary vs next を縮小ペア比較。
+6. 有意に勝つなら `INDEX_SWITCH.active = "next"`。巻き戻しは `"primary"` へ戻すのみ。
 
-- **分岐点 (次元)**: `multilingual-e5-large` は1024次元固定で `vector(1536)` と不一致。`preview/Qwen3-Embedding-4B-FP16` が`dimensions`指定 (MRL) で1536次元を出せればschema無変更で移行できる。出せなければ `schema` を `vector(1024)` へ変更 + 全再埋め込みとなる (大工事)。この実測が後段の第一歩。
+- **分岐点 (次元) の確定**: `dimensions` 指定 (MRL) はQwen3に無視され2560次元固定 (2026-12-10 probe実測) のため、1536次元維持 (schema無変更) の道は消滅。会議決定15で **案1 (Qwen3 + `vector(2560)`)** を採用 (askで本人確定・2026-12-10)。e5-large (1024) ・ゼロ埋め・ランダム投影・lineup監視の各案は比較の結果を見て6週判定 (2027-01-03頃) まで再審議メニューとして残す。
 - 6週判定 (2027-01-03頃) の「継続/解約」材料 (国内完結・Gemini鍵管理の解消) として間に合わせる。
 
 ## 5. 記事化の構え (前段の実装後に別工件)
