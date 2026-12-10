@@ -186,6 +186,15 @@ describe("POST /memory/search: 書き直し第一段 (QUERY_REWRITE)", () => {
     }
   };
 
+  // 0005 §2: 第二段 (QUERY_REWRITE_LLM) も同じ形で差し替える
+  const withLlm = async <T>(v: string | undefined, fn: () => Promise<T>): Promise<T> => {
+    const prev = process.env.QUERY_REWRITE_LLM;
+    if (v === undefined) delete process.env.QUERY_REWRITE_LLM; else process.env.QUERY_REWRITE_LLM = v;
+    try { return await fn(); } finally {
+      if (prev === undefined) delete process.env.QUERY_REWRITE_LLM; else process.env.QUERY_REWRITE_LLM = prev;
+    }
+  };
+
   it("既定 (off) では発火せず、その旨を応答に載せる", async () => {
     const t = await tokens();
     const sc = scope("rw-off");
@@ -193,7 +202,7 @@ describe("POST /memory/search: 書き直し第一段 (QUERY_REWRITE)", () => {
     const r = await withRewrite(undefined, () =>
       req("POST", "/memory/search", { token: t.reader, body: { scope: sc, q: "まったく別の問いはどうなっているか" } }));
     expect(r.status).toBe(200);
-    expect(r.json.rewrite).toEqual({ enabled: false, triggered: false, reason: null, q: null });
+    expect(r.json.rewrite).toEqual({ enabled: false, triggered: false, reason: null, q: null, source: null, llm_q: null });
   });
 
   it("on で首位類似度がしきい値未満なら書き直して融合し、profile に印を付ける", async () => {
@@ -203,9 +212,9 @@ describe("POST /memory/search: 書き直し第一段 (QUERY_REWRITE)", () => {
     const r = await withRewrite("on", () =>
       req("POST", "/memory/search", { token: t.reader, body: { scope: sc, q: "索引方針はどうなっているか" } }));
     expect(r.status).toBe(200);
-    expect(r.json.rewrite).toEqual({ enabled: true, triggered: true, reason: "low-similarity", q: "索引方針" });
+    expect(r.json.rewrite).toEqual({ enabled: true, triggered: true, reason: "low-similarity", q: "索引方針", source: "rule", llm_q: null });
     expect(r.json.results.length).toBeGreaterThan(0);
-    expect(r.json.results[0].profile.rewrite).toMatchObject({ fused: true });
+    expect(r.json.results[0].profile.rewrite).toMatchObject({ fused: true, source: "rule" });
   });
 
   it("on でも首位が十分に近ければ発火しない", async () => {
@@ -215,6 +224,31 @@ describe("POST /memory/search: 書き直し第一段 (QUERY_REWRITE)", () => {
     const r = await withRewrite("on", () =>
       req("POST", "/memory/search", { token: t.reader, body: { scope: sc, q: "完全一致の記憶\n書き直し不要。" } }));
     expect(r.json.results[0].id).toBe(id);
-    expect(r.json.rewrite).toEqual({ enabled: true, triggered: false, reason: null, q: null });
+    expect(r.json.rewrite).toEqual({ enabled: true, triggered: false, reason: null, q: null, source: null, llm_q: null });
+  });
+
+  it("第二段 (QUERY_REWRITE_LLM=on) でも REWRITE_LLM_* が未設定なら第一段だけが動く (0005 §2)", async () => {
+    const t = await tokens();
+    const sc = scope("rw-llm-unset");
+    await write(t.writer, sc, "書き直し検査の記憶", "低い類似度なら書き直す。");
+    const r = await withRewrite("on", () => withLlm("on", () =>
+      req("POST", "/memory/search", { token: t.reader, body: { scope: sc, q: "索引方針はどうなっているか" } })));
+    expect(r.status).toBe(200);
+    expect(r.json.rewrite).toEqual({
+      enabled: true, triggered: true, reason: "low-similarity", q: "索引方針", source: "rule", llm_q: null,
+    });
+    expect(r.json.results[0].profile.rewrite).toMatchObject({ fused: true, source: "rule" });
+  });
+
+  it("第二段の単独発火 (QUERY_REWRITE off + QUERY_REWRITE_LLM on) でも未設定なら何もしない", async () => {
+    const t = await tokens();
+    const sc = scope("rw-llm-solo");
+    await write(t.writer, sc, "第二段単独の記憶", "設定が無ければ検索は素のまま。");
+    const r = await withRewrite(undefined, () => withLlm("on", () =>
+      req("POST", "/memory/search", { token: t.reader, body: { scope: sc, q: "まったく別の問いはどうなっているか" } })));
+    expect(r.status).toBe(200);
+    expect(r.json.rewrite).toEqual({
+      enabled: true, triggered: false, reason: null, q: null, source: null, llm_q: null,
+    });
   });
 });

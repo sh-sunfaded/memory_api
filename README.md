@@ -153,7 +153,8 @@ URL: **https://memoryapi-o9h1.vercel.app**（project: `apps-builder-lab/memory_a
 - **相対時刻の解釈**: 「今日」「先週」「N日前」といった表現を、検索した時点の日本時間で具体的な日付に読み替え、`relative_time` として結果に付けます（本文は書き換えません）
 - **表記ゆれの補正**: 2026-12-09 から標準で有効です。`QUERY_NORMALIZE=off` で止められます
 - **ヒットしなかったときの再検索（現在はルールベース）**: 結果が0件、または最上位の類似度が0.55未満のとき、質問文から助詞や「〜とは？」のような定型句を取り除いて検索し直し、元の結果と RRF でまとめます。`QUERY_REWRITE=on` で有効になります（標準では無効）
-- **2つの索引による比較**: 埋め込みモデルを差し替える前に比べられるよう、`EMBEDDING_BASE_URL_NEXT` / `EMBEDDING_API_KEY_NEXT` / `EMBEDDING_MODEL_NEXT` と、もうひとつの索引（`memory_embeddings_next`、HNSW 付き）を用意しています。`npm run reindex` で新しい索引に全件を埋め込み直し、`npm run eval:compare` で今の索引と比べます。有意に良ければ `INDEX_SWITCH.active` を `next` に切り替え、戻すときは `primary` に戻すだけです
+- **再検索の第2段（LLM による言い換え）**: 同じ発火条件（0件、または最上位の類似度が0.55未満）のとき、OpenAI 互換の Chat Completions に問いだけを送り、言い換えた語列でもう一度検索します。元の結果・ルールベースの結果・LLM の結果を RRF でまとめます。`QUERY_REWRITE_LLM=on` で有効化（標準では無効）。接続先は `REWRITE_LLM_BASE_URL` / `REWRITE_LLM_API_KEY` / `REWRITE_LLM_MODEL`（既定はさくらのAI Engine `https://api.ai.sakura.ad.jp/v1` と `gpt-oss-120b`）、応答待ち上限は `REWRITE_LLM_TIMEOUT_MS`（既定 5000ms）です。タイムアウト・レート制限・空応答・壊れた応答のときは、この段が無かったものとして扱い、検索全体は落としません
+- **2つの索引による比較**: 埋め込みモデルを差し替える前に比べられるよう、`EMBEDDING_BASE_URL_NEXT` / `EMBEDDING_API_KEY_NEXT` / `EMBEDDING_MODEL_NEXT` と、もうひとつの索引（`memory_embeddings_next`、HNSW 付き）を用意しています。新モデルの埋め込み次元は `EMBEDDING_DIMENSIONS_NEXT` で指定できます（スキーマは `vector(1536)` 固定のため、現行では 1536 のみ。MRL による次元削減の可否は `src/eval/probe.ts` の `PROBE_DIMENSIONS` で実測します）。`npm run reindex` で新しい索引に全件を埋め込み直し、`npm run eval:compare` で今の索引と比べます。有意に良ければ `INDEX_SWITCH.active` を `next` に切り替え、戻すときは `primary` に戻すだけです
 - **記憶の整理（提案まで。適用は人が判断）**: `/cron/consolidate` が「この記憶はまとめられそう」「これは忘れてよさそう」という提案を作ります。一覧・適用・却下は管理者が `GET /admin/ops`、`POST /admin/ops/:id/apply`、`POST /admin/ops/:id/dismiss` で行います
 - **較正・観察用のツール**: `npm run calibrate`（重みの総当たり）、`simdistr`（類似度の分布）、`probe`（移行前の事前チェック）、`ops:window`（整理提案の確認）
 
