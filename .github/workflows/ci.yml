@@ -17,7 +17,11 @@ jobs:
     timeout-minutes: 45
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        # 0005 決定15: 次索引の列 halfvec(2560) を CI でも作れるよう pgvector を
+        # 1.0.0 に明示ピン。旧 pgvector/pgvector:pg16 は古い pgvector (halfvec 型無し) で
+        # drizzle-kit push が「type "halfvec(2560)" does not exist」(42704) で落ちた
+        # (run 48572119811)。本番 (さくらVPS) と同じ PostgreSQL 18 系に揃える。
+        image: pgvector/pgvector:1.0.0-pg18
         env:
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: memory_test
