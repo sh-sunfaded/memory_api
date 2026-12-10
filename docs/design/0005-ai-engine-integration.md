@@ -2,7 +2,7 @@
 
 - Status: accepted (2026-12-10)
 - 想定の格納先: `docs/design/0005-ai-engine-integration.md` (repo `memory_api`)
-- 位置づけ: [0001 仕様](0001-personal-memory-search-engine.md)・[0002 実装設計](0002-search-engine-implementation.md)・[0004 検索エンジン再構成](0004-implementation-design.md) の後続。空振り書き直しの第二段 (LLM言い換え) と埋め込みのAI Engine移行 (後段) を、さくらのAI Engine (OpenAI互換) 向けに設計する。設計書v0.1の正本はCanvas〈AI Engine統合設計書 v0.1〉で、本書は採決結果 (2026-12-10) を織り込んだrepo同梱版。0004と食い違う場合は0004が優先する。
+- 位置づけ: [0001 仕様](0001-personal-memory-search-engine.md)・[0002 実装設計](0002-search-engine-implementation.md)・[0004 検索エンジン再構成](0004-implementation-design.md) の後続。空振り書き直しの第二段 (LLM言い換え) と埋め込みのAI Engine移行 (後段) を、さくらのAI Engine (OpenAI互換) 向けに設計する。設計書v0.1の正本はCanvas〈AI Engine統合設計書 v0.1〉で、本書は採決結果 (2026-12-10) を織り込んだrepo同梱版。0004と食い違う場合は0004が優先する。本書の実装 (第二段・後段の実測口) は `0005-sakura` ブランチにのみ存在する (mainはGemini埋め込み純正のまま・マージ禁止、2026-12-10採決)。
 - 対象読者: 実装者。0001・0002・0004を前提文献とし、本書だけで着手できる必要十分を狙う。
 
 ## 1. 実測前提 (2026-12時点)
@@ -15,7 +15,7 @@
 | 互換 | OpenAI互換 (`/v1/chat/completions`・`/v1/embeddings`) + Anthropic互換 (Messages) |
 | 無償枠 | Chat 3,000リクエスト/月、Embeddings 10,000リクエスト/月。超過は課金されずレート制限のみ |
 | 埋め込みモデル | `multilingual-e5-large` (既定・1024次元固定) / `preview/Qwen3-Embedding-4B-FP16` (`dimensions`指定の可否は実測待ち) |
-| Chatモデル | `gpt-oss-120b` ほか (無償プランの`lineup`は申込後に実測) |
+| Chatモデル | `gpt-oss-120b` ほか (無償プラン申込・アカウントトークン発行は2026-12-10完了、`gpt-oss-120b` のchat completions 動作をcurl実測済み) |
 | 開始要件 | さくらのクラウドプロジェクト、電話認証、アカウントトークン (ID:シークレット形式、再表示不可) |
 | その他 | プロンプトキャッシュ非対応、Zero Data Retention (入力は学習・保存されない) |
 
@@ -28,12 +28,12 @@
 
 ## 2. 仕様会議第4回の決定 (2026-12-10、askで本人確定)
 
-設計書v0.1の論点1〜10が採決で全て確定した。**全票が推奨案 (文献案) で確定**。採決の記録文言は「askで本人確定」+ 日付 2026-12-10。
+設計書v0.1の論点1〜10が採決で全て確定した。**全票が推奨案 (文献案) で確定**。採決の記録文言は「askで本人確定」+ 日付 2026-12-10。同日、さくら実APIでの実測 (Test A〜D) を受けて会議決定14 (LLM契約の調整) を追加採決した。
 
 | 会議決定 | 論点 | 決定 |
 | --- | --- | --- |
 | 1 | 発火条件 | 第一段と同一条件 (0件か首位類似度 < 0.55) で、第一段に続けて実行。第一段が語列を返さなかった問いも対象。LLM呼び出しは検索1回につき最大1回 |
-| 2 | LLM契約 | chat completions 1回。出力は言い換え語列のみ (前置き・説明・箇条書き禁止)。temperature 0、max_tokens 128。送るのは問いのみ (検索結果・記憶本文は送らない)。応答が空・複数行・2000字超・破損なら第二段無し |
+| 2 | LLM契約 | chat completions 1回。出力は言い換え語列のみ (前置き・説明・箇条書き禁止)。temperature 0。送るのは問いのみ (検索結果・記憶本文は送らない)。応答が空・複数行・2000字超・破損なら第二段無し (max_tokens 128→512への調整は会議決定14) |
 | 3 | 融合 | 元の結果・第一段・第二段の3列を `fuseRewrite` 型のRRF (k=rrfK) で一括融合。`fuseRewrite` を可変長 (列の配列) へ一般化。同じ語列の列は1本に統合 |
 | 4 | env | `QUERY_REWRITE_LLM=on` (第二段・既定off)、`REWRITE_LLM_BASE_URL` / `REWRITE_LLM_API_KEY` / `REWRITE_LLM_MODEL` / `REWRITE_LLM_TIMEOUT_MS` (既定5000)。第一段と独立にon/offでき、第二段単独でも動く |
 | 5 | 失敗時挙動 | timeout・429・5xx・空応答のいずれも第二段を無かったことにする。検索全体は落とさない。失敗は`journal` (console.error) に1行のみ |
@@ -43,15 +43,16 @@
 | 9 | セキュリティ | アカウントトークンはVPSのenvのみ (repoに載せない。`.env.example`には変数名のみ)。CIでは外部APIを呼ばない。問いの全文は外部APIへ送るが、AI EngineはZero Data Retention・国内完結 |
 | 10 | 検収 | (a) unit: LLM clientの契約テスト (mock fetch)、可変長RRF融合の順位テスト。(b) golden 30問: `QUERY_REWRITE_LLM` on/offの縮小ペア比較 + 救済率 + latency。(c) 本番 (さくら): env設定、再起動、1発試験、journal確認 |
 | 11 | 後段の着手 | 前倒し。設計書v0.1の「着手はコンテスト後」を本人が改め、後段の実測口 (`EMBEDDING_DIMENSIONS_NEXT`・`PROBE_DIMENSIONS`) を今回の実装に含める。`INDEX_SWITCH` の切替そのものはprobe実測後 |
+| 14 | LLM契約の実測調整 | 2026-12-10のさくら実測 (gpt-oss-120b): reasoningトークンがmax_tokensを食い潰し、128ではcontentがnull・finish_reason lengthで語列が返らない (Test C)。`reasoning_effort: "low"` で0.53s・completion 52 tokenの語列1行が成立 (Test D)。`max_tokens: 512` + `reasoning_effort: "low"` を採用 (askで本人確定「推奨案で」・2026-12-10)。messagesはsystem指示1件+問い1件 |
 
-- 未決: AI Engine申込・トークン発行は本人の操作待ち (申込手順: さくらのクラウドコントロールパネルでプロジェクト作成、電話認証、クレジットカード登録、基盤モデル無償プラン申込、アカウントトークン `<UUID>:<シークレット>` 発行)。
-- 実測待ち: 無償プランのChatモデル`lineup` (`gpt-oss-120b` の有無)、VPSからchat 1発のlatency、`Qwen3-Embedding-4B` の`dimensions` (MRL) 対応と次元、golden on/off比較、本番1発試験。
+- 未決 (2026-12-10解消): AI Engine申込・トークン発行は完了。本人が基盤モデル無償プランへ申込・アカウントトークン `<UUID>:<シークレット>` を発行した (トークンはVPSのenvのみ・repoに載せない)。
+- 実測待ち: VPSからchat 1発のlatency、`Qwen3-Embedding-4B` の`dimensions` (MRL) 対応と次元、golden on/off比較、本番1発試験 (`gpt-oss-120b` のchat completions 動作は2026-12-10にcurl実測済み・reasoning_effort lowで0.53s)。
 
 ## 3. 前段: 書き直し第二段 (LLM言い換え) の実装仕様
 
 - **実装場所**: server本体 `api/[...path].ts` (単一ファイル構成は不変)。`rewriteLlmEnabled()` と `rewriteQueryLlm(q)` を追加。fetchのみなのでVercel本番でも同一コードが動く。
 - **発火**: `reason = mode==="force" ? "forced" : (mode==="auto"||llmOn) ? shouldRewrite(ranked) : null`。第二段は mode (QUERY_REWRITE) がoffでも llmOn (QUERY_REWRITE_LLM=on) なら単独発火する。
-- **LLM呼び出し**: OpenAI互換 `POST {REWRITE_LLM_BASE_URL}/chat/completions` (URL末尾スラッシュは除去)。messagesは問い1件のみ (systemなし・ユーザー役で問いのみ)。`temperature: 0`、`max_tokens: 128`。応答は `choices[0].message.content` をtrimし、空・複数行・2000字超は破損扱いでnull。
+- **LLM呼び出し**: OpenAI互換 `POST {REWRITE_LLM_BASE_URL}/chat/completions` (URL末尾スラッシュは除去)。messagesはsystem指示1件 (語列のみを出す指示) +問い1件 (検索結果・記憶本文は送らない)。`temperature: 0`、`max_tokens: 512`、`reasoning_effort: "low"` (会議決定14・gpt-oss系はreasoningがmax_tokensを食い潰す実測への対応)。応答は `choices[0].message.content` をtrimし、空・複数行・2000字超は破損扱いでnull。
 - **タイムアウト**: `AbortController` + `REWRITE_LLM_TIMEOUT_MS` (既定5000ms)。
 - **融合**: `fuseRewrite` を `(lists: readonly (readonly string[])[], k)` へ可変長化。`searchMemories` で元の結果・第一段・第二段を一括RRF融合 (k=rrfK)。同じ語列の列は1本に統合。
 - **応答契約** (後方互換): `rewrite: { enabled: mode!==false||llmOn, triggered, reason, q: rq??llmQ, source: rq?"rule":llmQ?"llm":null, llm_q }`。per-item `profile.rewrite: { fused: true, q, source }` (sourceは「この記憶を拾った段」、元の結果のみはnull)。

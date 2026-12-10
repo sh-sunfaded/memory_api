@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 // 空振りの書き直し第二段 (0005 §2, 2026-12-10 askで本人確定・全論点推奨案):
-// LLM言い換えの契約 (OpenAI互換 chat completions 1回・temperature 0・max_tokens 128・
-// 出力は語列のみ・失敗は第二段が無かったもの) と、3列 RRF 融合 (fuseRewrite の
+// LLM言い換えの契約 (OpenAI互換 chat completions 1回・temperature 0・max_tokens 512・
+// reasoning_effort low・出力は語列のみ・失敗は第二段が無かったもの) と、3列 RRF 融合 (fuseRewrite の
 // 可変長化) の純関数検査。DB も外部APIも使わない (fetch はスタブ)。
 import { describe, expect, it } from "vitest";
 import { embedNext, fuseRewrite, rewriteLlmEnabled, rewriteQueryLlm } from "../../api/[...path]";
@@ -69,7 +69,7 @@ describe("rewriteQueryLlm (0005 §2): LLM言い換えの契約", () => {
     });
   });
 
-  it("chat completions 1回・問いだけを送り、語列だけを返す (temperature 0・max_tokens 128)", async () => {
+  it("chat completions 1回・問いだけを送り、語列だけを返す (temperature 0・max_tokens 512・reasoning_effort low)", async () => {
     const { value, calls } = await withEnv({
       QUERY_REWRITE_LLM: "on",
       REWRITE_LLM_BASE_URL: "https://api.ai.sakura.ad.jp/v1/",
@@ -90,7 +90,8 @@ describe("rewriteQueryLlm (0005 §2): LLM言い換えの契約", () => {
     const body = JSON.parse(String(req.init.body));
     expect(body.model).toBe("gpt-oss-120b");
     expect(body.temperature).toBe(0);
-    expect(body.max_tokens).toBe(128);
+    expect(body.max_tokens).toBe(512);
+    expect(body.reasoning_effort).toBe("low");
     expect(body.messages).toHaveLength(2);
     expect(body.messages[0].role).toBe("system");
     expect(body.messages[0].content).toContain("言い換え語列のみ");
