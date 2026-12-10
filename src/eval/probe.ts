@@ -23,7 +23,6 @@ import { parseGoldenCsv } from "./golden-csv";
 //
 // 出力するもの:
 //   - 次元数の実測(schema vector(1536) と一致するかの警告付き)
-//   - PROBE_DIMENSIONS 指定時は dimensions パラメータの可否 (MRL対応モデルの実測)
 //   - レイテンシ p50/p95/max(1呼び出しごと)
 //   - golden質問の top-1/top-3(対象の埋め込み空間の中でのrank当て)
 //   - 消費リクエスト数(無料枠10,000の予算表の種)
@@ -44,18 +43,14 @@ const stripTrailingSlashes = (s: string): string => {
 };
 
 // 対象エンドポイントへの1回の埋め込み呼び出し(exact 1 request)
-// 0005 §3: dimensions (MRL) の可否を実測するための任意引数。未指定なら従来どおり
-// { model, input } だけを送る。
 const probeEmbed = async (
-  texts: string[], baseUrl: string, apiKey: string, model: string, dimensions?: number,
+  texts: string[], baseUrl: string, apiKey: string, model: string,
 ): Promise<{ vecs: number[][]; ms: number; status: number }> => {
   const t0 = performance.now();
-  const payload: Record<string, unknown> = { model, input: texts };
-  if (dimensions) payload.dimensions = dimensions;
   const res = await fetch(stripTrailingSlashes(baseUrl) + "/embeddings", {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer " + apiKey },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ model, input: texts }),
   });
   const ms = performance.now() - t0;
   if (!res.ok) {
@@ -93,12 +88,6 @@ const main = async () => {
     console.error("PROBE_BASE_URL / PROBE_API_KEY / PROBE_MODEL が未設定 (本番 EMBEDDING_* とは別変数)");
     process.exit(1);
   }
-  const reqDimsRaw = process.env.PROBE_DIMENSIONS;
-  const reqDims = reqDimsRaw == null || reqDimsRaw === "" ? undefined : Number(reqDimsRaw);
-  if (reqDims !== undefined && (!Number.isFinite(reqDims) || reqDims <= 0)) {
-    console.error("PROBE_DIMENSIONS は正の整数であること: " + reqDimsRaw);
-    process.exit(1);
-  }
 
   const args = process.argv.slice(2);
   const maxIdx = args.indexOf("--max-memories");
@@ -132,7 +121,7 @@ const main = async () => {
   for (const r of rows) {
     // 本文が長い場合は本番 embed() と同じ切り詰め
     const text = (r.title + "\n" + r.content).slice(0, 30000);
-    const { vecs, ms } = await probeEmbed([text], baseUrl, apiKey, model, reqDims);
+    const { vecs, ms } = await probeEmbed([text], baseUrl, apiKey, model);
     latencies.push(ms);
     requests++;
     dims = vecs[0]?.length ?? dims;
@@ -142,7 +131,7 @@ const main = async () => {
   const qVecs: number[][] = [];
   const qLat: number[] = [];
   for (const g of golden) {
-    const { vecs, ms } = await probeEmbed([g.q], baseUrl, apiKey, model, reqDims);
+    const { vecs, ms } = await probeEmbed([g.q], baseUrl, apiKey, model);
     latencies.push(ms);
     qLat.push(ms);
     requests++;
@@ -167,10 +156,8 @@ const main = async () => {
   const sortedLat = [...latencies].sort((a, b) => a - b);
   const report = {
     date: new Date().toISOString(),
-    target: { base_url: baseUrl, model, dimensions_requested: reqDims ?? null },
+    target: { base_url: baseUrl, model },
     dims,
-    dims_requested: reqDims ?? null,
-    dims_match_requested: reqDims == null ? null : dims === reqDims,
     dims_match_schema_1536: dims === 1536,
     memories: rows.length,
     golden_queries: golden.length,
@@ -186,11 +173,7 @@ const main = async () => {
     per_query: perQ,
   };
 
-  console.log(
-    "dims:", dims,
-    reqDims == null ? "" : dims === reqDims ? "(PROBE_DIMENSIONS=" + reqDims + " 採用。MRL対応)" : "(PROBE_DIMENSIONS=" + reqDims + " 無視された)",
-    dims === 1536 ? "(schema vector(1536) と一致)" : "!! schema vector(1536) と不一致。移管時の再スキーマ対象",
-  );
+  console.log("dims:", dims, dims === 1536 ? "(schema vector(1536) と一致)" : "!! schema vector(1536) と不一致。移管時の再スキーマ対象");
   console.log("top-1:", top1 + "/" + golden.length, "=", report.top1);
   console.log("top-3:", top3 + "/" + golden.length, "=", report.top3);
   console.log("latency(ms) p50:", report.latency_ms.p50, "p95:", report.latency_ms.p95, "max:", report.latency_ms.max);

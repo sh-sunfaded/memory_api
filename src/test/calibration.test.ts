@@ -99,9 +99,7 @@ describe("shouldRewrite / rewriteEnabled / fuseRewrite", () => {
     }
   });
   it("元と書き直しの順位を RRF で融合し、同点は元→書き直しの順", () => {
-    // 0005 §2 決定3: 2列固定から可変長 (元の結果・第一段・第二段) へ一般化。
-    expect(fuseRewrite([["x", "y", "z"], ["z", "w"]], 60)).toEqual(["z", "x", "y", "w"]);
-    expect(fuseRewrite([["a"], []], 60)).toEqual(["a"]);
-    expect(fuseRewrite([["x", "y"], ["y"], ["y", "w"]], 60)).toEqual(["y", "x", "w"]);
+    expect(fuseRewrite(["x", "y", "z"], ["z", "w"], 60)).toEqual(["z", "x", "y", "w"]);
+    expect(fuseRewrite(["a"], [], 60)).toEqual(["a"]);
   });
 });

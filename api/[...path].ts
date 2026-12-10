@@ -537,16 +537,10 @@ export const embedNext = async (text: string): Promise<EmbeddingResult> => {
   const base = process.env.EMBEDDING_BASE_URL_NEXT || process.env.EMBEDDING_BASE_URL;
   const key = process.env.EMBEDDING_API_KEY_NEXT || process.env.EMBEDDING_API_KEY;
   if (!base || !key) throw new Error("EMBEDDING_BASE_URL(_NEXT) / EMBEDDING_API_KEY(_NEXT) が未設定");
-  // 0005 §3 (後段の前倒し): MRL 対応モデルへの dimensions 指定。次索引の列は
-  // vector(1536) 固定なので、指定できる値は 1536 だけ (それ以外は下の次元検査か
-  // DB 側の制約で落ちる)。dimensions を無視して素の次元を返す模型はここで選別できる。
-  const dims = Number(process.env.EMBEDDING_DIMENSIONS_NEXT ?? "0");
-  const payload: Record<string, unknown> = { model, input: text.slice(0, 30000) };
-  if (dims > 0) payload.dimensions = dims;
   const res = await fetch(stripTrailingSlashes(base) + "/embeddings", {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer " + key },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ model, input: text.slice(0, 30000) }),
     signal: AbortSignal.timeout(Number(process.env.EMBEDDING_TIMEOUT_MS ?? "15000")),
   });
   if (!res.ok) throw new Error("embedding (next) failed: HTTP " + res.status);
@@ -1591,75 +1585,17 @@ export const shouldRewrite = (results: ReadonlyArray<{ similarity: number }>): "
   return results[0].similarity < CALIBRATION.rewrite_trigger_sim.value ? "low-similarity" : null;
 };
 
-/** 複数列の順位 (元の結果・書き直し第一段・第二段) を RRF で融合した id 列
- *  (同点は先頭の列ほど早い出現順)。0005 §2 論点3: 2列固定から可変長へ一般化。 */
-export const fuseRewrite = (lists: readonly (readonly string[])[], k: number): string[] => {
+/** 元の順位 a と書き直しの順位 b を RRF で融合した id 列 (同点は a→b の出現順) */
+export const fuseRewrite = (a: readonly string[], b: readonly string[], k: number): string[] => {
   const score = new Map<string, number>();
   const order: string[] = [];
   const add = (ids: readonly string[]) => ids.forEach((id, i) => {
     if (!score.has(id)) { score.set(id, 0); order.push(id); }
     score.set(id, (score.get(id) ?? 0) + 1 / (k + i + 1));
   });
-  lists.forEach(add);
+  add(a); add(b);
   return order.map((id, i) => ({ id, i, s: score.get(id) ?? 0 }))
     .sort((x, y) => (y.s - x.s) || (x.i - y.i)).map((x) => x.id);
-};
-
-// ===== 空振りの書き直し第二段 (0005 §2, 2026-12-10 askで本人確定・全論点推奨案) =====
-// LLM言い換え: OpenAI互換 chat completions に「問いだけ」を送って言い換え語列を
-// 作る (検索結果・記憶本文は送らない。トークン削減と Zero Data Retention の両面)。
-// 発火条件は第一段と同一 (0件か首位類似度 < rewrite_trigger_sim) で、第一段が語列を
-// 返さなかった問いも対象。QUERY_REWRITE_LLM は第一段 (QUERY_REWRITE) と独立で、
-// 第二段単独でも動く。LLM呼び出しは検索1回につき最大1回。
-// 失敗 (timeout・429・5xx・空応答・破損) は第二段が無かったものとして扱い、検索全体は
-// 落とさない (journal には1行のみ)。
-export const rewriteLlmEnabled = (): boolean => process.env.QUERY_REWRITE_LLM === "on";
-
-export const rewriteQueryLlm = async (q: string): Promise<string | null> => {
-  const base = process.env.REWRITE_LLM_BASE_URL;
-  const key = process.env.REWRITE_LLM_API_KEY;
-  const model = process.env.REWRITE_LLM_MODEL;
-  // 設定が揃っていなければ第二段は無かったもの (外部APIも呼ばない)
-  if (!base || !key || !model) return null;
-  try {
-    const res = await fetch(stripTrailingSlashes(base) + "/chat/completions", {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: "Bearer " + key },
-      body: JSON.stringify({
-        model,
-        temperature: 0,
-        max_tokens: 128,
-        messages: [
-          {
-            role: "system",
-            content: "検索クエリの書き直し装置。出力は言い換え語列のみ。前置き・説明・箇条書きは禁止。",
-          },
-          { role: "user", content: q },
-        ],
-      }),
-      signal: AbortSignal.timeout(Number(process.env.REWRITE_LLM_TIMEOUT_MS ?? "5000")),
-    });
-    if (!res.ok) {
-      console.error("rewrite-llm skipped: HTTP " + res.status);
-      return null;
-    }
-    const json = (await res.json()) as { choices?: Array<{ message?: { content?: unknown } }> };
-    const content = json.choices?.[0]?.message?.content;
-    if (typeof content !== "string") {
-      console.error("rewrite-llm skipped: broken response");
-      return null;
-    }
-    const out = content.trim();
-    // 空応答・複数行 (前置きや箇条書きの混入)・異常に長い語列は破損扱いで第二段無し
-    if (out === "" || out.includes("\n") || out.length > 2000) {
-      console.error("rewrite-llm skipped: empty or malformed output");
-      return null;
-    }
-    return out;
-  } catch (e) {
-    console.error("rewrite-llm skipped:", e instanceof Error ? e.name + ": " + e.message : e);
-    return null;
-  }
 };
 
 // --- 検索: semantic 近傍（§5.2） ---
@@ -1759,41 +1695,18 @@ export const searchMemories = async (p: SearchInput, opts: SearchOptions = {}) =
   const index = opts.index ?? INDEX_SWITCH.active;
   const first = await searchCandidates(p, p.q, index);
   // ランキング層 (0004 §3・§4): 合成スコアで並べ、rank_profile と根拠カードを付ける
-  let ranked: Array<(typeof first.cands)[number] & { profile: RankProfile & { rewrite?: { fused: true; q: string; source: "rule" | "llm" | null } } }> =
+  let ranked: Array<(typeof first.cands)[number] & { profile: RankProfile & { rewrite?: { fused: true; q: string } } }> =
     rankCandidates(first.cands, first.ctx, weights, { rrfK }).slice(0, p.limit);
-  // 発火判定 (0005 §2 論点1): 第一段・第二段とも同一条件 (0件か首位類似度 < 閾値)。
-  // 第二段 (QUERY_REWRITE_LLM) は第一段 (QUERY_REWRITE) と独立で、mode=false でも
-  // 単独で発火できる。どちらも走り得ない時は判定もしない (旧挙動のまま)。
-  const llmOn = rewriteLlmEnabled();
-  const reason = mode === "force" ? "forced"
-    : mode === "auto" || llmOn ? shouldRewrite(ranked) : null;
-  const rq = reason && mode !== false ? rewriteQuery(p.q) : null;
-  const llmQ = reason && llmOn ? await rewriteQueryLlm(p.q) : null;
-  // 3列融合 (0005 §2 論点3): 元の結果・第一段・第二段の順で一括 RRF 融合。
-  // 同じ語列に書き直した段は1本にまとめる (埋め込みの重複呼び出しをしない)。
-  const rewrites: Array<{ q: string; source: "rule" | "llm" }> = [];
-  if (rq) rewrites.push({ q: rq, source: "rule" });
-  if (llmQ && !rewrites.some((w) => w.q === llmQ)) rewrites.push({ q: llmQ, source: "llm" });
-  if (rewrites.length > 0) {
-    const byId = new Map(ranked.map((r) => [r.id, r]));
-    const sources = new Map<string, "rule" | "llm">();
-    const lists: string[][] = [ranked.map((r) => r.id)];
-    for (const w of rewrites) {
-      const second = await searchCandidates(p, w.q, index);
-      const rankedN = rankCandidates(second.cands, first.ctx, weights, { rrfK }).slice(0, p.limit);
-      for (const r of rankedN) {
-        if (!byId.has(r.id)) byId.set(r.id, r);
-        if (!sources.has(r.id)) sources.set(r.id, w.source);
-      }
-      lists.push(rankedN.map((r) => r.id));
-    }
-    const fusedQ = rewrites[0].q;
-    ranked = fuseRewrite(lists, rrfK).slice(0, p.limit)
+  const reason = mode === "force" ? "forced" : mode === "auto" ? shouldRewrite(ranked) : null;
+  const rq = reason ? rewriteQuery(p.q) : null;
+  if (rq) {
+    const second = await searchCandidates(p, rq, index);
+    const ranked2 = rankCandidates(second.cands, first.ctx, weights, { rrfK }).slice(0, p.limit);
+    const byId = new Map([...ranked2, ...ranked].map((r) => [r.id, r]));
+    ranked = fuseRewrite(ranked.map((r) => r.id), ranked2.map((r) => r.id), rrfK).slice(0, p.limit)
       .map((id) => {
         const r = byId.get(id)!;
-        // profile.rewrite (0005 §2 論点6): source は「この記憶を拾った書き直しの段」。
-        // 元の結果にだけ居た記憶は融合の影響下だが、拾った段の出所は無いので null。
-        return { ...r, profile: { ...r.profile, rewrite: { fused: true as const, q: fusedQ, source: sources.get(id) ?? null } } };
+        return { ...r, profile: { ...r.profile, rewrite: { fused: true as const, q: rq } } };
       });
   }
   const basetime = first.now.toISOString();
@@ -1803,14 +1716,7 @@ export const searchMemories = async (p: SearchInput, opts: SearchOptions = {}) =
     model: first.model,
     index,
     rank: { weights, basis: "composite-v1+rrf", rrf_k: rrfK },
-    rewrite: {
-      enabled: mode !== false || llmOn,
-      triggered: rq !== null || llmQ !== null,
-      reason: rq !== null || llmQ !== null ? reason : null,
-      q: rq ?? llmQ,
-      source: rq ? "rule" : llmQ ? "llm" : null,
-      llm_q: llmQ,
-    },
+    rewrite: { enabled: mode !== false, triggered: rq !== null, reason: rq ? reason : null, q: rq },
     basetime,
     relative_time: relativeTime,
     results: ranked.map((r) => ({
