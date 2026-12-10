@@ -1,30 +1,50 @@
 # memory_api
 
-AIのための記憶API。決定・事実・制約・好み・TODOを、開けることのできる根拠と取り消し履歴付きで読み書きする。仕様は仕様書v0.3 (6週判定ゲート型)、検索エンジンの実装設計は [docs/design/](docs/design/)、設計判断は [docs/adr/](docs/adr/) を参照。
+AIに「記憶」を持たせるためのAPIです。
 
-**稼働状況 (2026-12-09以降)**: さくらのVPS 1GB (Rocky Linux 10 + PostgreSQL 18 + pgvector + node 22) の1台構成で本番稼働中。生存確認は `https://memory-api-jp.duckdns.org/healthz` (`{"status":"ok","db":"ok"}`)。nodeプロセスのメモリ使用の山は60MB台 (systemd計上)。CI 251検査が緑の状態で切替した。旧構成 (Vercel + Neon) のdeploy手順も本READMEに残している。
+チームで決めたこと、確認した事実、守るべき制約、好み、やることリスト。こうした情報を、**なぜそうなったのか（根拠）** と **いつ誰がどう直したのか（履歴）** と一緒に保存し、AIからも人からも読み書きできるようにしています。根拠はリンクとして実際に開けるものに限り、訂正しても前の版は消えません。
+
+もう少し詳しい資料はこちらです。
+
+- 仕様: 仕様書 v0.3（6週ごとに続けるかどうかを判定する進め方）
+- 検索エンジンの実装設計: [docs/design/](docs/design/)
+- 設計判断の記録 (ADR): [docs/adr/](docs/adr/)
+
+## いまの稼働状況
+
+2026-12-09 から、さくらのVPS（メモリ1GB）1台で本番運用しています。中身は Rocky Linux 10 + PostgreSQL 18 + pgvector + Node.js 22 です。
+
+- 生存確認: `https://memory-api-jp.duckdns.org/healthz` が `{"status":"ok","db":"ok"}` を返せば正常です
+- Node プロセスのメモリ使用量はピークでも60MB台（systemd の計測値）に収まっています
+- 251件のCIテストがすべて通った状態で切り替えました
+
+それ以前は Vercel + Neon で動かしていました。その手順も戻し先として下のほうに残してあります。
+
+## 全体像
 
 ```
-[人] → GitHub issueフォーム → 同期bot ┐
-[AI] → MCP 工具4本 ──────────────────├→ [HTTP API (Hono, 1ファイル)] → [PostgreSQL + pgvector]
-[人] → Slack /why (検索口) ─────────┘            ↑
-                                        [Gemini埋め込みadapter] (1536次元へ強制)
+[人] → GitHub の issue フォーム → 同期bot ┐
+[AI] → MCP ツール（4種類） ──────────────├→ [HTTP API (Hono, 1ファイル)] → [PostgreSQL + pgvector]
+[人] → Slack の /why（検索用）──────────┘            ↑
+                                          [Gemini 埋め込みアダプタ]（1536次元にそろえる）
 ```
 
-## Quickstart (3 step)
+書き込みは主に GitHub の issue から、読み出しは AI なら MCP 経由、人なら Slack の `/why` コマンドから、という分担です。
+
+## まず動かしてみる（3ステップ）
 
 ```bash
-# 1. clone と schema
+# 1. 取得とスキーマ作成
 git clone https://github.com/sh-sunfaded/memory_api.git
 cd memory_api && npm install
-cp .env.example .env          # DATABASE_URL (PostgreSQL + pgvector) を書く
-npm run db:push               # スキーマ作成
-psql $DATABASE_URL -f sql/001_indexes.sql   # HNSW / trigram 索引
+cp .env.example .env          # DATABASE_URL（PostgreSQL + pgvector）を書き込む
+npm run db:push               # テーブルを作る
+psql $DATABASE_URL -f sql/001_indexes.sql   # HNSW / trigram の索引を作る
 
-# 2. トークン発行 (secretは一度しか表示されない)
+# 2. トークンを発行（secret は一度しか表示されないので控えておく）
 npm run token -- ai-writer write
 
-# 3. seed (任意) と検索 1本
+# 3. サンプルデータの投入（任意）と、検索を1回
 EMBEDDING_BASE_URL=https://memory-api-jp.duckdns.org/api \
 EMBEDDING_API_KEY=<Geminiキー> EMBEDDING_MODEL=gemini-embedding-001 npm run db:seed
 curl -X POST http://localhost:3000/memory/search \
@@ -32,51 +52,55 @@ curl -X POST http://localhost:3000/memory/search \
   -d '{"scope":{"type":"project","id":"memory_api"},"q":"なぜNeonなのか"}'
 ```
 
-PostgreSQLは`VPS`内でもNeonでも同じ手順 ([セットアップ](#セットアップ-postgresql) と [Vercelへのdeploy](#vercelへのdeploy-旧構成) を参照)。埋め込みは本番のadapter (`/api/embeddings`) を指せば、ローカルのseed/evalでもそのまま動く (ADR-0007)。
+PostgreSQL は VPS 上のものでも Neon でも手順は同じです（詳しくは[データベースの準備](#データベースの準備-postgresql)と[Vercel へのデプロイ](#vercel-へのデプロイ旧構成)を参照）。埋め込みは本番のアダプタ（`/api/embeddings`）を指定すれば、手元でのデータ投入や評価もそのまま動きます（ADR-0007）。
 
-## 成分
+## 使っている技術
 
-- **API**: TypeScript + Hono (routing素体, ADR-0011。入力検査は zod、型は zod に一本化)。server本体は `api/[...path].ts` の1ファイル (self-contained, ADR-0007)
-- **DB**: PostgreSQL + pgvector (本番は`VPS`内のPostgreSQL 18、drizzle / テーブル: memories, memory_revisions, api_tokens, idempotency_keys, ratelimits, reference_logs + 補助表5つ)。schemaは `vector(1536)` 固定
-- **host (本番)**: さくらのVPS 1GB。systemd service (常駐・自動再起動) + systemd timer 3本 (cron相当: 毎時の掃除 / 10分毎の統合 / 日次の監査)。TLS終端はCaddy 2.11 (DuckDNSのサブドメインへHTTP-01で発行、自動更新)
-- **host (旧構成)**: Vercel (Node Functions, cron 2本)。GitHub連携deployのみ ([Vercelへのdeploy](#vercelへのdeploy-旧構成))
-- **埋め込み**: Gemini `gemini-embedding-001` → `api/embeddings.ts` adapterが1536次元に縮小して`OpenAI`型で供給 (ADR-0007)。二重索引 (比較用の次索引) は `EMBEDDING_BASE_URL_NEXT` 等の別変数
-- **検索エンジン** ([docs/design/0004](docs/design/0004-implementation-design.md)): 合成スコア (composite-v1+rrf) + 粒度RRF融合 + 根拠カード + 相対時刻解釈 + 表記ゆれ補正 + 空振り書き直し + 二重索引 + 整理層 (提案のみ・適用は人) + 較正レジストリ
-- **書き口**: GitHub issueフォーム (`.github/ISSUE_TEMPLATE/memory.yml`) → 同期bot (webhook, 片方向 GitHub→API)
-- **読み口**: MCP (`POST /mcp`、streamable HTTP 2025-06-18・stateless, ADR-0014。工具4本の広告は server 本体が正本で、`npm run mcp` で tools.json をも生成) と Slack /why
-- **test**: vitest 251件。unit層はDB不要、`*.db.test.ts` 規約で分離 ([test の実行](#test-の実行-db-要否の分離))
+- **API**: TypeScript + Hono（ADR-0011）。入力チェックと型定義は zod に一本化しています。サーバー本体は `api/[...path].ts` の1ファイルに収まっていて、ほかに依存しません（ADR-0007）
+- **データベース**: PostgreSQL + pgvector。本番は VPS 上の PostgreSQL 18 です。ORM は drizzle で、主なテーブルは memories, memory_revisions, api_tokens, idempotency_keys, ratelimits, reference_logs と補助テーブル5つ。ベクトルは `vector(1536)` で固定しています
+- **本番ホスト**: さくらのVPS 1GB。API は systemd のサービスとして常駐し、落ちても自動で再起動します。定期処理は systemd timer 3本（毎時の掃除、10分ごとの統合、毎日の監査）。HTTPS は Caddy 2.11 が受け持ち、DuckDNS のサブドメインに証明書を自動で発行・更新しています
+- **旧ホスト**: Vercel（Node Functions、cron 2本）。GitHub 連携でのデプロイのみ使います（[Vercel へのデプロイ](#vercel-へのデプロイ旧構成)）
+- **埋め込み**: Gemini の `gemini-embedding-001` を使い、`api/embeddings.ts` のアダプタで1536次元に縮めて OpenAI 互換の形式で返しています（ADR-0007）。モデル比較用の2つ目の索引は `EMBEDDING_BASE_URL_NEXT` などの別の環境変数で設定します
+- **検索エンジン**（[docs/design/0004](docs/design/0004-implementation-design.md)）: 複数の指標を合わせたスコアリング、粒度ごとの結果の融合、根拠カード、「先週」などの相対時刻の解釈、表記ゆれの補正、ヒットしなかったときの再検索、2つの索引の比較、記憶の整理提案（適用は人が判断）、重みの較正。詳しくは[検索エンジン](#検索エンジン)の節で
+- **書き込みの入口**: GitHub の issue フォーム（`.github/ISSUE_TEMPLATE/memory.yml`）→ 同期bot（webhook。GitHub → API の一方向）
+- **読み出しの入口**: MCP（`POST /mcp`。streamable HTTP 2025-06-18、ステートレス。ADR-0014）と Slack の `/why`。MCP のツール定義はサーバー本体が正で、`npm run mcp` で tools.json も生成できます
+- **テスト**: vitest で251件。DB 不要の unit テストと DB が必要なテストはファイル名で分けています（[テストの実行](#テストの実行)）
 
-## セットアップ (PostgreSQL)
+## データベースの準備 (PostgreSQL)
 
-1. PostgreSQL (18系を推奨) + [pgvector](https://github.com/pgvector/pgvector) を用意。Neonを使う場合は **POOLED** 接続文字列をコピー
-2. SQLで拡張を有効化:
+1. PostgreSQL（18系がおすすめ）と [pgvector](https://github.com/pgvector/pgvector) を用意します。Neon を使う場合は **POOLED** の接続文字列をコピーしてください
+2. SQL で拡張機能を有効にします。
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 ```
 
-3. `.env` に DATABASE_URL を設定して:
+3. `.env` に DATABASE_URL を書いてから、次を実行します。
 
 ```bash
 npm install
-npm run db:push          # スキーマ作成
-psql $DATABASE_URL -f sql/001_indexes.sql   # HNSW / trigram 索引 (PG内で実行)
+npm run db:push          # テーブルを作る
+psql $DATABASE_URL -f sql/001_indexes.sql   # HNSW / trigram の索引（PostgreSQL 上で実行）
 ```
 
-### トークン発行 (secretは一度しか表示されない)
+### トークンの発行
+
+secret は発行時に一度しか表示されません。必ず控えておいてください。
 
 ```bash
-npm run token -- memory-admin admin    # 人間・削除用
-npm run token -- ai-writer write        # AI書込用
+npm run token -- memory-admin admin    # 人間用。削除などの管理操作
+npm run token -- ai-writer write        # AI の書き込み用
 npm run token -- slack-read read        # 検索用
 ```
 
-トークンはSHA-256のハッシュでのみ保存する (保存場所から読まれてもそのままでは使えない)。
+データベースにはトークンの SHA-256 ハッシュしか保存しないので、万一中身を読まれてもそのままでは使えません。
 
-## 本番: さくらのVPS 1台構成
+## 本番環境: さくらのVPS 1台構成
 
-Rocky Linux 10 + PostgreSQL 18 + pgvector 1.0 + node 22。API本体は `npm run dev` と同じ起動口 (`src/serve.ts`、素の`node`の`http` `server`) を`systemd`で常駐させる。埋め込み`adapter`の `/api/embeddings` はこの起動口が横取りして載せる (Vercelはファイルシステムルーティングが自動で載せるが、素のnode:httpはそれを持たないため。2026-12-09の`cutover`で実測)。
+Rocky Linux 10 + PostgreSQL 18 + pgvector 1.0 + Node.js 22 です。API は `npm run dev` と同じ起動スクリプト（`src/serve.ts`。Node 標準の `http` サーバー）を systemd で常駐させています。
+
+埋め込みアダプタの `/api/embeddings` も、この起動スクリプトがまとめて受け持ちます。Vercel ではファイルの配置から自動でルーティングされますが、素の Node の http サーバーにはその仕組みがないためです（2026-12-09 の切り替え作業で、実際にここでつまずきました）。
 
 ```ini
 # /etc/systemd/system/memory-api.service
@@ -96,115 +120,117 @@ User=<user>
 WantedBy=multi-user.target
 ```
 
-時間駆動はtimer 3本。決まった時刻に自サーバーのcron窓へHTTPリクエストを送るだけ (窓は `CRON_SECRET` のBearerで保護):
+定期処理は timer 3本です。決まった時刻に、自分自身の cron 用エンドポイントへ HTTP リクエストを送るだけのシンプルな作りです（エンドポイントは `CRON_SECRET` の Bearer トークンで保護しています）。
 
-| timer | schedule | 窓 | 役割 |
+| timer | 実行タイミング | エンドポイント | やること |
 | --- | --- | --- | --- |
-| 掃除 | 毎時 | `/cron/ttl-sweep` | 期限切れの記憶の後始末と帳簿の掃除 |
-| 統合 | 10分毎 | `/cron/consolidate` | 近い記憶を束ねる提案を作る (適用は人) |
-| 監査 | 日次 06:00 | `/cron/audit-export` | 帳簿を外へ書き出し、直近7日の指標を返す |
+| 掃除 | 毎時 | `/cron/ttl-sweep` | 期限切れの記憶の後始末と、ログ類の掃除 |
+| 統合 | 10分ごと | `/cron/consolidate` | 似た記憶をまとめる提案を作る（適用は人が判断） |
+| 監査 | 毎日 06:00 | `/cron/audit-export` | ログを外部に書き出し、直近7日の指標を返す |
 
-TLS終端はCaddy 2.11 (公式バイナリ)。DuckDNSの無料サブドメインへHTTP-01で証明書を発行し、自動更新に任せる。外からは `https://memory-api-jp.duckdns.org/healthz` が生存確認の窓。
+HTTPS は Caddy 2.11（公式バイナリ）で終端しています。DuckDNS の無料サブドメインに HTTP-01 で証明書を発行し、更新も自動です。外から動いているか確かめるには `https://memory-api-jp.duckdns.org/healthz` を叩いてください。
 
-## Vercelへのdeploy (旧構成)
+## Vercel へのデプロイ（旧構成）
 
-本番: **https://memoryapi-o9h1.vercel.app** (project: `apps-builder-lab/memory_api-o9h1`。さくら切替後は温存の戻し先)
+URL: **https://memoryapi-o9h1.vercel.app**（project: `apps-builder-lab/memory_api-o9h1`）。さくらに切り替えた今は、何かあったときの戻し先として残しています。
 
-- **ビルドステップなし**。repoにpushした形のままdeployする (ADR-0007)
-- **deployはGitHub連携のみ**: mainへのpushで自動ビルドされる。CLIで出す場合は Git ビルドの `vercel redeploy <deployment URL>` のみ使う。作業ツリーからの `vercel deploy` は、未pushのコミットと `ignore` 外の秘密値が同梱される事故 (2026-11-24) により**禁止** (事故の全容と再発防止は [ADR-0012](docs/adr/0012-deploy-github-integration-only.md))
-- deploy 同梱物は `.vercelignore` (許可リスト形式) で api/・vercel.json・package.json に限定される (ADR-0012)
-- Environment Variables に `.env.example` の一式を設定 (CRON_SECRET も)。埋め込み3点:
-  - `EMBEDDING_API_KEY` = AI Studio で発行したキー (ASCIIのみ)
-  - `EMBEDDING_BASE_URL` = `https://<本番host>/api` (自`deployment`の`adapter`)
-  - `EMBEDDING_MODEL` = `gemini-embedding-001` (1536次元で vector(1536) と一致)
-- `vercel.json` の crons 2本 (ttl-sweep毎時 / audit-export日次) が自動で登録される。functions設定は `api/*.ts` / maxDuration 60 / memory 1024 (ADR-0003 注記参照)
+- **ビルド工程はありません**。リポジトリに push した状態がそのままデプロイされます（ADR-0007）
+- **デプロイは GitHub 連携だけで行います**。main に push すると自動でビルドされます。CLI を使う場合も、Git 由来のビルドを `vercel redeploy <deployment URL>` で出し直すだけにしてください。作業中のディレクトリから `vercel deploy` するのは**禁止**です。2026-11-24 に、未 push のコミットや ignore されていない秘密情報まで一緒にアップロードされる事故が起きたためです（経緯と再発防止策は [ADR-0012](docs/adr/0012-deploy-github-integration-only.md)）
+- デプロイに含めるファイルは `.vercelignore`（許可したものだけを含める形式）で api/・vercel.json・package.json に絞っています（ADR-0012）
+- Environment Variables には `.env.example` の項目をひと通り設定します（CRON_SECRET も含む）。埋め込みに関わるのは次の3つです。
+  - `EMBEDDING_API_KEY` = AI Studio で発行したキー（ASCII 文字のみ）
+  - `EMBEDDING_BASE_URL` = `https://<本番ホスト>/api`（自分のデプロイのアダプタ）
+  - `EMBEDDING_MODEL` = `gemini-embedding-001`（1536次元で vector(1536) と一致）
+- `vercel.json` に書いた cron 2本（ttl-sweep を毎時、audit-export を毎日）は自動で登録されます。functions の設定は `api/*.ts` / maxDuration 60 / memory 1024 です（ADR-0003 の注記を参照）
 
-## 検索エンジン ([docs/design/0004](docs/design/0004-implementation-design.md))
+## 検索エンジン
 
-- **合成スコア**: 類似度と型・根拠・鮮度の重みの合成 (`rank.basis: composite-v1+rrf`)。重みは較正レジストリ (`CALIBRATION`) で1箇所管理し、golden 30問の格子較正で有意な勝者が無ければ据え置く (現行 `w_sim=1`・他0)
-- **粒度RRF融合**: 検索引きの粒度 (fixed / section / untagged) ごとの近傍候補をRRF (k=60) で融合
-- **根拠カード**: 各結果に evidence の要約カードと `explain` (順位の根拠) を付ける
-- **相対時刻解釈**: 「今日」「先週」「N日前」等の相対時刻を検索時の Asia/Tokyo 暦で解き、結果に `relative_time` として載せる (本文は書き換えない)
-- **表記ゆれ補正**: `QUERY_NORMALIZE=off` で無効化できる (2026-12-09から既定で有効)
-- **空振り書き直し (第一段・規則ベース)**: 0件か首位類似度 < 0.55 のとき、問いから助詞や疑問の定型句を剥がした語列で再検索し、元の結果とRRF融合する。`QUERY_REWRITE=on` で有効 (既定off)
-- **二重索引**: 埋め込みモデルの差し替え比較用に `EMBEDDING_BASE_URL_NEXT` / `EMBEDDING_API_KEY_NEXT` / `EMBEDDING_MODEL_NEXT` と次索引 (`memory_embeddings_next`, HNSW付き) を持つ。`npm run reindex` で次索引へ全再埋め込みし、`npm run eval:compare` で現行と縮小ペア比較、有意に勝てば `INDEX_SWITCH.active` を `next` へ (巻き戻しは `primary` へ戻すのみ)
-- **整理層 (提案のみ・適用は人)**: `/cron/consolidate` が統合と忘却の提案を作る。一覧・適用・却下は admin: `GET /admin/ops`、`POST /admin/ops/:id/apply`、`POST /admin/ops/:id/dismiss`
-- **較正・観測道具**: `npm run calibrate` (重み格子) / `simdistr` (類似度分布) / `probe` (移植前プローブ) / `ops:window` (整理の提案窓)
+設計の詳細は [docs/design/0004](docs/design/0004-implementation-design.md) にあります。ここでは何をしているかをざっくり紹介します。
 
-## bots
+- **合成スコア**: 意味の近さに加えて、記憶の種類・根拠の有無・新しさを重み付けして順位を決めます（`rank.basis: composite-v1+rrf`）。重みは較正レジストリ（`CALIBRATION`）の1か所で管理しています。ゴールデンセット30問で重みの組み合わせを総当たりし、はっきり良くなる組み合わせがなければ変えません（現在は `w_sim=1`、ほかは0）
+- **粒度ごとの融合**: 検索対象の粒度（fixed / section / untagged）ごとに候補を集め、RRF（k=60）でひとつの順位にまとめます
+- **根拠カード**: 各結果に根拠の要約カードと、なぜその順位なのかの説明（`explain`）を付けます
+- **相対時刻の解釈**: 「今日」「先週」「N日前」といった表現を、検索した時点の日本時間で具体的な日付に読み替え、`relative_time` として結果に付けます（本文は書き換えません）
+- **表記ゆれの補正**: 2026-12-09 から標準で有効です。`QUERY_NORMALIZE=off` で止められます
+- **ヒットしなかったときの再検索（現在はルールベース）**: 結果が0件、または最上位の類似度が0.55未満のとき、質問文から助詞や「〜とは？」のような定型句を取り除いて検索し直し、元の結果と RRF でまとめます。`QUERY_REWRITE=on` で有効になります（標準では無効）
+- **2つの索引による比較**: 埋め込みモデルを差し替える前に比べられるよう、`EMBEDDING_BASE_URL_NEXT` / `EMBEDDING_API_KEY_NEXT` / `EMBEDDING_MODEL_NEXT` と、もうひとつの索引（`memory_embeddings_next`、HNSW 付き）を用意しています。`npm run reindex` で新しい索引に全件を埋め込み直し、`npm run eval:compare` で今の索引と比べます。有意に良ければ `INDEX_SWITCH.active` を `next` に切り替え、戻すときは `primary` に戻すだけです
+- **記憶の整理（提案まで。適用は人が判断）**: `/cron/consolidate` が「この記憶はまとめられそう」「これは忘れてよさそう」という提案を作ります。一覧・適用・却下は管理者が `GET /admin/ops`、`POST /admin/ops/:id/apply`、`POST /admin/ops/:id/dismiss` で行います
+- **較正・観察用のツール**: `npm run calibrate`（重みの総当たり）、`simdistr`（類似度の分布）、`probe`（移行前の事前チェック）、`ops:window`（整理提案の確認）
 
-### GitHub (書き口)
+## 外部サービスとの連携
 
-1. Issueを作る → Settings → Webhooks → `https://memory-api-jp.duckdns.org/hooks/github`
-2. secret = GITHUB_WEBHOOK_SECRET (content type: application/json)
-3. issueに `memory` ラベル + `type:decision` 等を付けると取り込まれる
-4. 409類似が出た場合は `memory:conflict` ラベルが付く (GITHUB_TOKEN設定時)
+### GitHub（書き込み用）
 
-### Slack (検索口)
+1. リポジトリの Settings → Webhooks で `https://memory-api-jp.duckdns.org/hooks/github` を登録します
+2. secret には GITHUB_WEBHOOK_SECRET を設定します（content type は application/json）
+3. issue に `memory` ラベルと `type:decision` などの種類ラベルを付けると取り込まれます
+4. よく似た記憶がすでにあって登録が止まった（409）場合は、issue に `memory:conflict` ラベルが付きます（GITHUB_TOKEN を設定している場合）
 
-1. Slack App で slash command `/why` を作る → Request URL: `https://memory-api-jp.duckdns.org/hooks/slack`
-2. Signing Secret = SLACK_SIGNING_SECRET
+### Slack（検索用）
 
-### MCP (AI工具口, ADR-0014)
+1. Slack App でスラッシュコマンド `/why` を作り、Request URL に `https://memory-api-jp.duckdns.org/hooks/slack` を指定します
+2. Signing Secret には SLACK_SIGNING_SECRET を設定します
 
-1. endpoint: `POST https://memory-api-jp.duckdns.org/mcp`。streamable HTTP 改訂 2025-06-18・stateless (セッション発行なし・GET は 405・通知は 202)
-2. 認証: `Authorization: Bearer <token>` (RBAC は階層実装なので、write 権 1 本で読み書き両方の工具が使える)
-3. 工具4本: `memory_search` / `memory_context` / `memory_write` (dry_run・idempotency_key 対応) / `memory_correct` (訂正対象 `id` が必須)。広告 (tools/list) と `mcp/tools.json` は server 本体の `buildMcpTools` が単一正本
-4. tools/call の実行は内部転送で既存ルートを回すため、rate limit の窓と reference_logs の計上が MCP 経由でもそのまま載る。書込で 409 になった場合は `isError: true` で candidates/next_actions ごと工具結果に返る
-5. Custom MCP Connector への登録: API Token 認証で上記 URL と write 権トークンを設定
-6. CORS: `MCP_ALLOWED_ORIGINS` (カンマ区切り) を設定すると、許可リスト内の Origin だけを `echo` する (未設定なら従来どおり `*`。サーバ間の工具呼び出しは Origin 無しで影響を受けない)
+### MCP（AI 用のツール、ADR-0014）
 
-### 会話内循環 (接続したらの規約)
+1. エンドポイントは `POST https://memory-api-jp.duckdns.org/mcp` です。streamable HTTP（2025-06-18 版）のステートレス実装なので、セッションは発行しません。GET には 405、通知には 202 を返します
+2. 認証は `Authorization: Bearer <token>` です。権限は上位が下位を含む作りなので、write 権限のトークンが1本あれば読み書き両方のツールが使えます
+3. ツールは4つ: `memory_search`（検索）/ `memory_context`（前提の取得）/ `memory_write`（書き込み。dry_run と idempotency_key に対応）/ `memory_correct`（訂正。対象の `id` が必須）。ツール一覧（tools/list）と `mcp/tools.json` は、どちらもサーバー本体の `buildMcpTools` から作られます
+4. ツールの実行は内部で既存の API ルートに転送しているので、レート制限や利用ログ（reference_logs）も MCP 経由で同じように効きます。書き込みが 409 になった場合は `isError: true` として、似ている記憶の候補と次に取れる操作を添えて返します
+5. Claude の Custom MCP Connector に登録するときは、API Token 認証で上の URL と write 権限のトークンを設定してください
+6. CORS: `MCP_ALLOWED_ORIGINS`（カンマ区切り）を設定すると、そこに書いた Origin からのリクエストにだけ許可を返します。未設定なら今まで通り `*` です。サーバー同士の呼び出しには Origin が付かないので影響はありません
 
-MCPで会話に繋いだら、次の循環を規約として使う:
+### 会話の中での使い方（つないだら守ってほしいこと）
 
-1. 会話の冒頭で `memory_context` で前提 (制約と直近の決定) を引く
-2. 設計判断の前に検索を最低1回回す
-3. 書くべきことがあれば (型と根拠を) 宣言してから書く。書きたくなったら既存の近似を疑う
+AI を MCP でつないだら、会話の中で次の流れを守るようにしています。
 
-## API窓口の一覧
+1. 会話の最初に `memory_context` で前提（制約と最近の決定）を読み込む
+2. 設計の判断をする前に、少なくとも1回は検索する
+3. 書き込むときは、種類と根拠をはっきりさせてから書く。書きたくなったら、まず似た記憶がすでにないか疑う
 
-| method | path | 権限 | 役割 |
+## API の一覧
+
+| method | path | 必要な権限 | 内容 |
 | --- | --- | --- | --- |
-| GET | /healthz | 無 | 生存確認のみ |
-| GET | /healthz/detail | read | 件数・埋め込みモデル整合・索引の診断 |
-| POST | /memory | write | 書込 (予行演習 `dry_run` と冪等 `idempotency-key` 付き) |
+| GET | /healthz | なし | 生存確認だけ |
+| GET | /healthz/detail | read | 件数、埋め込みモデルの整合性、索引の状態 |
+| POST | /memory | write | 書き込み（お試し実行の `dry_run` と、二重登録を防ぐ `idempotency-key` に対応） |
 | POST | /memory/search | read | 意味検索 |
-| GET | /memory | read | 一覧 (絞り込みとページ送り) |
-| GET | /memory/context | read | 前提の要約 (制約と直近の決定) |
-| GET | /memory/:id | read | 1件の照会 |
-| GET | /memory/:id/history | read | 変更履歴 (snapshot 付き) |
-| PATCH | /memory/:id | write | 訂正 (snapshot を残す) |
-| DELETE | /memory/:id | admin | 論理削除 |
-| POST | /memory/:id/restore | admin | 復活 |
-| GET | /admin/ops | admin | 整理の提案の一覧 |
-| POST | /admin/ops/:id/apply, /admin/ops/:id/dismiss | admin | 提案の適用・却下 |
-| GET/POST | /cron/ttl-sweep, /cron/consolidate, /cron/audit-export | cron秘密値 | 時間駆動 |
-| POST | /hooks/github, /hooks/slack | 署名検査 | 人間の書き口と読み口 |
-| POST | /mcp | read | MCP (JSON-RPC、工具4本) |
+| GET | /memory | read | 一覧（絞り込みとページ送り） |
+| GET | /memory/context | read | 前提のまとめ（制約と最近の決定） |
+| GET | /memory/:id | read | 1件の取得 |
+| GET | /memory/:id/history | read | 変更履歴（各時点のスナップショット付き） |
+| PATCH | /memory/:id | write | 訂正（前の版はスナップショットとして残る） |
+| DELETE | /memory/:id | admin | 削除（論理削除） |
+| POST | /memory/:id/restore | admin | 削除したものを元に戻す |
+| GET | /admin/ops | admin | 整理提案の一覧 |
+| POST | /admin/ops/:id/apply, /admin/ops/:id/dismiss | admin | 整理提案の適用・却下 |
+| GET/POST | /cron/ttl-sweep, /cron/consolidate, /cron/audit-export | cron 用の秘密値 | 定期処理 |
+| POST | /hooks/github, /hooks/slack | 署名の検証 | GitHub と Slack からの受け口 |
+| POST | /mcp | read | MCP（JSON-RPC、ツール4つ） |
 
-レート制限は固定1時間窓で、read/write/hook別に数える (既定で書込60、読み取り240、hook 60。`RATE_LIMIT_PER_HOUR` 等)。
+レート制限は1時間ごとの固定枠で、read / write / hook を別々に数えます。標準では書き込み60回、読み取り240回、hook 60回です（`RATE_LIMIT_PER_HOUR` などで変更できます）。
 
-## 動作確認
+## 動作確認の例
 
 ```bash
-# 書込 (decision は evidence+reason が必須)
+# 書き込み（decision は evidence と reason が必須）
 curl -X POST https://memory-api-jp.duckdns.org/memory \
   -H "Authorization: Bearer $AI_WRITER_TOKEN" -H "content-type: application/json" \
   -d '{"type":"decision","scope":{"type":"project","id":"memory_api"},"title":"...","content":"...","reason":"...","evidence":[{"kind":"document","ref":"https://..."}]}'
 
-# 類似0.85超の書込 → 409 + candidates が返る (ADR-0004)
+# 類似度が0.85を超える記憶がすでにあると、409 と候補一覧が返る（ADR-0004）
 
 # 検索
 curl -X POST https://memory-api-jp.duckdns.org/memory/search \
   -H "Authorization: Bearer $TOKEN" -H "content-type: application/json" \
   -d '{"scope":{"type":"project","id":"memory_api"},"q":"なぜNeonなのか"}'
 
-# 前提の要約 (制約+決定)
+# 前提のまとめ（制約と決定）
 curl "https://memory-api-jp.duckdns.org/memory/context?scope_id=memory_api" \
   -H "Authorization: Bearer $TOKEN"
 
-# MCP (ADR-0014): initialize → tools/list → tools/call
+# MCP（ADR-0014）: initialize → tools/list → tools/call の順に呼ぶ
 curl -X POST https://memory-api-jp.duckdns.org/mcp \
   -H "Authorization: Bearer $TOKEN" -H "content-type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}'
@@ -213,14 +239,14 @@ curl -X POST https://memory-api-jp.duckdns.org/mcp \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_search","arguments":{"scope":{"type":"project","id":"memory_api"},"q":"なぜNeonなのか"}}}'
 ```
 
-## test の実行 (DB 要否の分離)
+## テストの実行
 
-- `npm test`: DB が無い環境でも通る **unit 層**のみを回す (`vitest.unit.config.ts`)
-- `npm run test:all`: 全テスト (DB 必須。CI と同じ)。`npm run test:db` は DB 準備 (prepare-db → db:push → apply-indexes) の後に全テストを走らせる
-- **DB が要るテストはファイル名を `*.db.test.ts` にする** 規約。unit 層に DB 触る検査を混ぜると CI の unit step (DATABASE_URL 無しで実行) が赤くなって検出される
-- CI は install (npm ci 固定・lockfile保護) / typecheck / lint / unit / db / tests の全 step を回す (report は ci-reports ブランチ)
+- `npm test`: DB がない環境でも通る **unit テスト** だけを実行します（`vitest.unit.config.ts`）
+- `npm run test:all`: すべてのテストを実行します（DB が必要。CI と同じ内容）。`npm run test:db` なら、DB の準備（prepare-db → db:push → apply-indexes）をしてから全テストを走らせます
+- **DB を使うテストはファイル名を `*.db.test.ts` にする** 決まりです。unit テストに DB を使う処理が紛れ込むと、DATABASE_URL なしで動く CI の unit ステップが失敗するので、すぐに気づけます
+- CI では install（`npm ci` で lockfile を固定）、型チェック、lint、unit、DB、全テストを順に実行します（結果は ci-reports ブランチに残ります）
 
-## golden評価
+## 検索精度の評価（ゴールデンセット）
 
 ```bash
 DATABASE_URL="<DB POOLED URL>" \
@@ -228,55 +254,59 @@ EMBEDDING_BASE_URL=https://memory-api-jp.duckdns.org/api \
 EMBEDDING_API_KEY=... EMBEDDING_MODEL=gemini-embedding-001 npm run eval
 ```
 
-質問と期待する記憶の対をCSVで30問持ち、top-1が0.7、top-3が0.9を下回れば検収し直し (ADR-0001)。30件未満は参考値表示。現在の実績: **top-1 28/30・top-3 30/30 (GATE PASS、0004反映後)**。`npm run eval:json` で機械可読、`npm run eval:compare` で新旧2構成の縮小ペア比較 (t検定・必要問い数)。
+「この質問ならこの記憶が出てほしい」という組を CSV で30問用意しています。1位に正解が来る割合が0.7、3位以内に入る割合が0.9を下回ったら、検収をやり直します（ADR-0001）。30問に満たないときは参考値として表示します。
 
-直近7日の指標 (`writes_7d` / `reads_7d` / `zero_rate_7d`) は日次の `audit-export` の応答にも載る。数値は`journal`に日次で残る。
+現在の成績は **1位正解 28/30、3位以内 30/30（合格。0004 の改善を反映した後）** です。`npm run eval:json` で機械が読みやすい形式の出力に、`npm run eval:compare` で新旧2つの構成の比較（t検定と、必要な問題数の目安つき）になります。
 
-## 6週判定の実測 (reference_logs)
+直近7日の指標（`writes_7d` / `reads_7d` / `zero_rate_7d`）は、毎日の `audit-export` の応答にも含まれ、ジャーナルに日ごとに記録されます。
+
+## 6週判定のための実測（reference_logs）
+
+「使われているか」を確かめるためのクエリです。
 
 ```sql
--- 書けているか (週次)
+-- 書き込まれているか（週ごと）
 SELECT count(*) FROM reference_logs WHERE kind='write' AND created_at > now() - interval '7 days';
 -- 読まれているか
 SELECT count(*) FROM reference_logs WHERE kind IN ('search','context') AND created_at > now() - interval '7 days';
--- 検索に当たっているか (0件応答率)
+-- 検索で何か見つかっているか（0件だった割合）
 SELECT count(*) FILTER (WHERE result_count=0)::float / count(*) FROM reference_logs WHERE kind='search';
 ```
 
-## 運用の固定文言
+## 運用ルール
 
-- 個人情報・顧客機密を書かない (ADR-0006)
-- type=constraint はTTL禁止、type=todo はTTL必須 (仕様書 §5.1)
-- 削除は admin (人間) のみ。`DELETE /memory/:id` は `status` を `deleted` に遷移させるだけで、本文は `revision` の `snapshot` として残る (応答は 204 で本文を返さないので、この意味は文書で明示する)
-- read 権限は削除済み (expired/deleted) の記憶も一覧・履歴経由で読める (snapshot 保全が §5.1 の設計である以上 本文の完全秘匿は無い)。read トークンを渡す相手はこの前提で選ぶ (改訂4 M4 の方針)
+- 個人情報や顧客の機密は書かない（ADR-0006）
+- type=constraint（制約）には有効期限（TTL）を付けない。type=todo には必ず付ける（仕様書 §5.1）
+- 削除できるのは管理者（人間）だけです。`DELETE /memory/:id` は `status` を `deleted` に変えるだけで、本文は変更履歴のスナップショットとして残ります。応答は 204 で本文を返さないため、この点はここに明記しておきます
+- read 権限があれば、削除済みや期限切れ（expired/deleted）の記憶も一覧や履歴から読めます。履歴を残すことを優先した設計なので、本文を完全に隠す手段はありません。read トークンを誰に渡すかは、この前提で決めてください
 
-## エラー型一覧
+## エラーの種類
 
-エラー応答の `type` はこの一覧を指す (問題報告書第1報 L3、2026-11-24)。機械種の収まる先は `status` により分かれる: 400/401/404/429/500 では `title`、409 では `subtype` に入る (409 の `title` は固定文言 `similar memories exist`。改訂4 L12 是正)。追加文脈は `detail`。
+エラー応答の `type` はこの表を指しています。エラーの種類を表す値がどこに入るかは status によって違い、400/401/404/429/500 では `title`、409 では `subtype` に入ります（409 の `title` は常に `similar memories exist` です）。補足情報は `detail` に入ります。
 
-| status | 機械種 (収まる先と値) | 意味 |
+| status | 種類（入る場所と値） | 意味 |
 | --- | --- | --- |
-| 400 | `title`: `validation` | 入力が zod 検査・規則検査に落ちる。`detail` は `{path, message}[]` 形式 (第1報 L9 の契約) |
-| 401 | `title`: `unauthorized` | トークンが無い/無効 |
-| 404 | `title`: `not-found` | 対象が無い (id の形式が違う場合も同じ扱い) |
-| 409 | `subtype`: `similar-actives` | 0.85超の近似 active 記憶がある (ADR-0004) |
-| 409 | `subtype`: `duplicate-id` | 明示 id の衝突 |
-| 409 | `subtype`: `target-not-active` / `target-missing` | 訂正・削除・復活の対象が active でない / 無い |
-| 409 | `subtype`: `invalid-transition` | status に対して不許可のイベント (仕様書 §3.2) |
-| 409 | `subtype`: `superseder-active` | 置換連鎖のどこかに active な後継が残る |
-| 409 | `subtype`: `supersedes-target-not-active` | 置換対象が active でない |
-| 409 | `subtype`: `supersedes-scope-mismatch` | 置換対象が書込先と別 scope に属する |
-| 409 | `subtype`: `stale-write` | 読み取りの後に他の変更が通った (PATCH 楽観ロック) |
-| 429 | `title`: `rate-limit` | 読み取り/書込の窓を超えた |
-| 500 | `title`: `internal` | 内部エラー (detail には乗せずログへ。N-4) |
+| 400 | `title`: `validation` | 入力が zod の検査やルールの検査に通らなかった。`detail` は `{path, message}[]` の形 |
+| 401 | `title`: `unauthorized` | トークンがない、または無効 |
+| 404 | `title`: `not-found` | 対象が見つからない（id の形式が違う場合も同じ扱い） |
+| 409 | `subtype`: `similar-actives` | 類似度0.85を超える有効な記憶がすでにある（ADR-0004） |
+| 409 | `subtype`: `duplicate-id` | 指定した id がすでに使われている |
+| 409 | `subtype`: `target-not-active` / `target-missing` | 訂正・削除・復元の対象が有効な状態でない / 存在しない |
+| 409 | `subtype`: `invalid-transition` | 今の status では許されていない操作（仕様書 §3.2） |
+| 409 | `subtype`: `superseder-active` | 置き換えの連鎖のどこかに、有効な後継の記憶が残っている |
+| 409 | `subtype`: `supersedes-target-not-active` | 置き換え対象が有効な状態でない |
+| 409 | `subtype`: `supersedes-scope-mismatch` | 置き換え対象が、書き込み先とは別の scope にある |
+| 409 | `subtype`: `stale-write` | 読み取った後に、ほかの変更が先に反映された（PATCH の楽観ロック） |
+| 429 | `title`: `rate-limit` | 読み取りまたは書き込みの回数制限を超えた |
+| 500 | `title`: `internal` | 内部エラー（詳細は応答に含めず、ログにだけ残す） |
 
-## コード規約 (lint で強制)
+## コーディング規約（lint でチェック）
 
-- **function 宣言は使わない。`const` のアロー関数で書く** (ESLint `func-style`)
-- **interface は使わない。`type` で書く** (ESLint `@typescript-eslint/consistent-type-definitions`)
+- **`function` 宣言は使わず、`const` + アロー関数で書く**（ESLint `func-style`）
+- **`interface` は使わず、`type` で書く**（ESLint `@typescript-eslint/consistent-type-definitions`）
 
-CI (`npx eslint .`) が `api/**` と `src/**` の `TypeScript` に適用する (問題報告書第1報 L6、2026-11-24)。
+CI の `npx eslint .` が、`api/**` と `src/**` の TypeScript ファイルに適用します。
 
-## License
+## ライセンス
 
 MPL-2.0
