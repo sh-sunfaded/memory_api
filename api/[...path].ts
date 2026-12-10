@@ -1767,11 +1767,15 @@ export const searchCandidates = async (p: SearchInput, q: string = p.q, index: I
   };
 };
 
-// 索引の切替定数 (決定15・17): 検索が既定で引く索引。next へ切り替えた後も、
-// ここを primary に戻せば即座に巻き戻る (旧索引は物理削除するまで残っている)。
+// 索引の切替 (決定15・17・2026-12-11 env改訂): 検索が既定で引く索引。repo既定は
+// primary (CI/db試験は「書込は旧索引・書いたら直ちに当たる」前提。94bef7f2 の定数
+// nextでdb 18件が赤になった実測)。本番は .env の INDEX_SWITCH_ACTIVE=next で切替、
+// 巻き戻しは未設定へ戻すだけ (旧索引は物理削除するまで残っている)。
 export type IndexName = "primary" | "next";
-// 2026-12-11 ask採決: 次索引 (Qwen3+halfvec(2560)) へ切替 (compare-202612101621 pass)。
-export const INDEX_SWITCH: { readonly active: IndexName } = { active: "next" };
+export const INDEX_SWITCH: { readonly active: IndexName } = {
+  // 綴り違いは全て primary へ落とす (fail-safe は旧索引側)
+  active: process.env.INDEX_SWITCH_ACTIVE === "next" ? "next" : "primary",
+};
 
 export type SearchOptions = {
   // 二重索引の比較 (評価器) 用。既定は INDEX_SWITCH.active

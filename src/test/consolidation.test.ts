@@ -38,8 +38,8 @@ describe("CALIBRATION (フェーズ4の登録項目)", () => {
     expect(CALIBRATION.job_budget_ms.value).toBe(20000);
     expect(CALIBRATION.job_batch.value).toBe(50);
   });
-  it("索引の切替定数は next (2026-12-11採決・primary へ戻せば即巻き戻し)", () => {
-    expect(INDEX_SWITCH.active).toBe("next");
+  it("索引の切替定数は既定 primary (INDEX_SWITCH_ACTIVE=next で切替・env改訂は index-switch.test.ts)", () => {
+    expect(INDEX_SWITCH.active).toBe("primary");
   });
 });
 
