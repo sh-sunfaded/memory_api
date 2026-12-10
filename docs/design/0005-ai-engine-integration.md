@@ -76,6 +76,7 @@
 6. 有意に勝つなら `INDEX_SWITCH.active = "next"`。巻き戻しは `"primary"` へ戻すのみ。
 
 - **分岐点 (次元) の確定**: `dimensions` 指定 (MRL) はQwen3に無視され2560次元固定 (2026-12-10 probe実測) のため、1536次元維持 (schema無変更) の道は消滅。会議決定15で **案1 (Qwen3 + `halfvec(2560)`)** を採用 (askで本人確定・2026-12-10)。e5-large (1024) ・ゼロ埋め・ランダム投影・lineup監視の各案は比較の結果を見て6週判定 (2027-01-03頃) まで再審議メニューとして残す。
+- **CI通過の要件 (2026-12-10実装)**: 次索引の列 `halfvec(2560)` は drizzle-orm 0.38 のネイティブ `halfvec` (`vector_extension`) で定義する。customType (`dataType: "halfvec(2560)"`) の形だと drizzle-kit 0.30 が識別子引用符付きの `"halfvec(2560)"` を発行し、`type "halfvec(2560)" does not exist` (42704) で push が落ちる (CI実測2回。CI側の pgvector 1.0.0 に halfvec 型が実在しても発生)。drizzle-orm issue #4674 と同根の既知バグで、drizzle-kit 0.31.4 で native 型として修正済み。このため drizzle-kit を `^0.31.11` へ上げ、`package-lock.json` も更新した (drizzle-kit 0.31.11・入れ子 esbuild 0.25.12・tsx依存は既存の tsx 4.23 を共用)。CIのpostgres service image は `pgvector/pgvector:1.0.0-pg18` にピン済み (本番VPSと同系)。
 - 6週判定 (2027-01-03頃) の「継続/解約」材料 (国内完結・Gemini鍵管理の解消) として間に合わせる。
 
 ## 5. 記事化の構え (前段の実装後に別工件)

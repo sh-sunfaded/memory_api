@@ -34,7 +34,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { and, desc, eq, gte, inArray, isNotNull, lt, lte, sql } from "drizzle-orm";
 import {
-  boolean, customType, doublePrecision, index, integer, jsonb, pgEnum, pgTable, primaryKey, text, timestamp, uuid,
+  boolean, customType, doublePrecision, halfvec, index, integer, jsonb, pgEnum, pgTable, primaryKey, text, timestamp, uuid,
 } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { createMiddleware } from "hono/factory";
@@ -61,11 +61,12 @@ export const vector1536 = customType<{ data: number[]; driverData: string }>({
 // ので、次索引は halfvec(2560) (fp16) + halfvec_cosine_ops で組む。コサイン距離への
 // 影響は fp16 の丸めのみ。旧索引 (memories.embedding) は Gemini の vector(1536) のまま
 // (main = Gemini型・マージ禁止と同じ二重構成)。
-export const halfvec2560 = customType<{ data: number[]; driverData: string }>({
-  dataType() { return "halfvec(2560)"; },
-  toDriver(value: number[]) { return JSON.stringify(value); },
-  fromDriver(value: string): number[] { return JSON.parse(value); },
-});
+// 列の定義には drizzle-orm 0.38 のネイティブ halfvec (vector_extension) を使う
+// (memory_embeddings_next.embedding)。customType で dataType "halfvec(2560)" を返す形だと
+// drizzle-kit 0.30 が識別子引用符付きの "halfvec(2560)" を発行して 42704 に落ちる
+// (CI 実測 2回。pgvector 1.0.0 に halfvec 型は実在しても発生。drizzle-orm issue #4674
+// と同根の引用符問題で、0.31.4 で native 型として修正済み)。このため drizzle-kit を
+// ^0.31.11 へ、列をネイティブ halfvec へ、両方揃えて解決した (2026-12-10)。
 
 export type EvidenceItem = { kind: string; ref: string; quote?: string }
 
@@ -200,7 +201,7 @@ export const memorySalience = pgTable("memory_salience", {
 export const memoryEmbeddingsNext = pgTable("memory_embeddings_next", {
   memoryId: uuid("memory_id").primaryKey(),
   model: text("model").notNull(),
-  embedding: halfvec2560("embedding").notNull(),
+  embedding: halfvec("embedding", { dimensions: 2560 }).notNull(),
   builtAt: timestamp("built_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
 });
 
