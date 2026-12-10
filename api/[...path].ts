@@ -1770,7 +1770,8 @@ export const searchCandidates = async (p: SearchInput, q: string = p.q, index: I
 // 索引の切替定数 (決定15・17): 検索が既定で引く索引。next へ切り替えた後も、
 // ここを primary に戻せば即座に巻き戻る (旧索引は物理削除するまで残っている)。
 export type IndexName = "primary" | "next";
-export const INDEX_SWITCH: { readonly active: IndexName } = { active: "primary" };
+// 2026-12-11 ask採決: 次索引 (Qwen3+halfvec(2560)) へ切替 (compare-202612101621 pass)。
+export const INDEX_SWITCH: { readonly active: IndexName } = { active: "next" };
 
 export type SearchOptions = {
   // 二重索引の比較 (評価器) 用。既定は INDEX_SWITCH.active
