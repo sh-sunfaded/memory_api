@@ -15,8 +15,9 @@ AIに「記憶」を持たせるためのAPIです。
 2026-12-09 から、さくらのVPS（メモリ1GB）1台で本番運用しています。中身は Rocky Linux 10 + PostgreSQL 18 + pgvector + Node.js 22 です。
 
 - 生存確認: `https://memory-api-jp.duckdns.org/healthz` が `{"status":"ok","db":"ok"}` を返せば正常です
-- Node プロセスのメモリ使用量はピークでも60MB台（systemd の計測値）に収まっています
+- メモリ使用量はサービス全体 (tsx と node) のピークで約110MB、node プロセス単体では60MB台に収まっています（systemd の計測値）
 - 251件のCIテストがすべて通った状態で切り替えました
+- 2026-12-11 に検索側の埋め込みをさくらのAI Engine（`preview/Qwen3-Embedding-4B-FP16`、次索引 `halfvec(2560)`）へ切り替えました（本番は `INDEX_SWITCH_ACTIVE=next`。切替前の比較は下記）
 
 それ以前は Vercel + Neon で動かしていました。その手順も戻し先として下のほうに残してあります。
 
@@ -26,7 +27,8 @@ AIに「記憶」を持たせるためのAPIです。
 [人] → GitHub の issue フォーム → 同期bot ┐
 [AI] → MCP ツール（4種類） ──────────────├→ [HTTP API (Hono, 1ファイル)] → [PostgreSQL + pgvector]
 [人] → Slack の /why（検索用）──────────┘            ↑
-                                          [Gemini 埋め込みアダプタ]（1536次元にそろえる）
+                    書込時: [Gemini 埋め込みアダプタ]（1536次元にそろえる）
+                    検索時: [さくらのAI Engine] `preview/Qwen3-Embedding-4B-FP16`（次索引 `halfvec(2560)`、`index=next`）
 ```
 
 書き込みは主に GitHub の issue から、読み出しは AI なら MCP 経由、人なら Slack の `/why` コマンドから、という分担です。
@@ -58,9 +60,9 @@ PostgreSQL は VPS 上のものでも Neon でも手順は同じです（詳し�
 
 - **API**: TypeScript + Hono（ADR-0011）。入力チェックと型定義は zod に一本化しています。サーバー本体は `api/[...path].ts` の1ファイルに収まっていて、ほかに依存しません（ADR-0007）
 - **データベース**: PostgreSQL + pgvector。本番は VPS 上の PostgreSQL 18 です。ORM は drizzle で、主なテーブルは memories, memory_revisions, api_tokens, idempotency_keys, ratelimits, reference_logs と補助テーブル5つ。ベクトルは `vector(1536)` で固定しています（モデル比較用の次索引 `memory_embeddings_next` は `halfvec(2560)`・0005決定15）
-- **本番ホスト**: さくらのVPS 1GB。API は systemd のサービスとして常駐し、落ちても自動で再起動します。定期処理は systemd timer 3本（毎時の掃除、10分ごとの統合、毎日の監査）。HTTPS は Caddy 2.11 が受け持ち、DuckDNS のサブドメインに証明書を自動で発行・更新しています
+- **本番ホスト**: さくらのVPS 1GB。API は systemd のサービスとして常駐し、落ちても自動で再起動します。定期処理は systemd timer 5本（毎時の掃除、10分ごとの統合、毎日の監査、毎時の再埋め込み、毎日のバックアップ）。HTTPS は Caddy 2.11 が受け持ち、DuckDNS のサブドメインに証明書を自動で発行・更新しています。API の 3000 番はパケットフィルタ/firewalld で閉じており、外から届くのは Caddy の 443 番（と証明書取得の 80 番）だけです
 - **旧ホスト**: Vercel（Node Functions、cron 2本）。GitHub 連携でのデプロイのみ使います（[Vercel へのデプロイ](#vercel-へのデプロイ旧構成)）
-- **埋め込み**: Gemini の `gemini-embedding-001` を使い、`api/embeddings.ts` のアダプタで1536次元に縮めて OpenAI 互換の形式で返しています（ADR-0007）。モデル比較用の2つ目の索引は `EMBEDDING_BASE_URL_NEXT` などの別の環境変数で設定します
+- **埋め込み**: 書込側は Gemini の `gemini-embedding-001` を `api/embeddings.ts` のアダプタで1536次元に縮めて使っています（ADR-0007）。検索側は 2026-12-11 からさくらのAI Engine の `preview/Qwen3-Embedding-4B-FP16` です（次索引 `memory_embeddings_next` は `halfvec(2560)`、本番は `INDEX_SWITCH_ACTIVE=next`）。切替前の比較には `EMBEDDING_BASE_URL_NEXT` などの別の環境変数を使います
 - **検索エンジン**（[docs/design/0004](docs/design/0004-implementation-design.md)）: 複数の指標を合わせたスコアリング、粒度ごとの結果の融合、根拠カード、「先週」などの相対時刻の解釈、表記ゆれの補正、ヒットしなかったときの再検索、2つの索引の比較、記憶の整理提案（適用は人が判断）、重みの較正。詳しくは[検索エンジン](#検索エンジン)の節で
 - **書き込みの入口**: GitHub の issue フォーム（`.github/ISSUE_TEMPLATE/memory.yml`）→ 同期bot（webhook。GitHub → API の一方向）
 - **読み出しの入口**: MCP（`POST /mcp`。streamable HTTP 2025-06-18、ステートレス。ADR-0014）と Slack の `/why`。MCP のツール定義はサーバー本体が正で、`npm run mcp` で tools.json も生成できます
@@ -120,15 +122,19 @@ User=<user>
 WantedBy=multi-user.target
 ```
 
-定期処理は timer 3本です。決まった時刻に、自分自身の cron 用エンドポイントへ HTTP リクエストを送るだけのシンプルな作りです（エンドポイントは `CRON_SECRET` の Bearer トークンで保護しています）。
+定期処理は timer 5本です。掃除・統合・監査の3本は、決まった時刻に自分自身の cron 用エンドポイントへ HTTP リクエストを送るだけのシンプルな作りです（エンドポイントは `CRON_SECRET` の Bearer トークンで保護しています）。残り2本（再埋め込み、バックアップ）は VPS の運用で足したもので、API のエンドポイントは使いません。
 
-| timer | 実行タイミング | エンドポイント | やること |
+| timer | 実行タイミング | 実行方法 | やること |
 | --- | --- | --- | --- |
 | 掃除 | 毎時 | `/cron/ttl-sweep` | 期限切れの記憶の後始末と、ログ類の掃除 |
 | 統合 | 10分ごと | `/cron/consolidate` | 似た記憶をまとめる提案を作る（適用は人が判断） |
 | 監査 | 毎日 06:00 | `/cron/audit-export` | ログを外部に書き出し、直近7日の指標を返す |
+| 再埋め込み | 毎時 | `npm run reindex` を直接実行 | 次索引（`index=next`）に無い記憶だけ埋め込み直す（反映まで最大1時間） |
+| バックアップ | 毎日 03:30頃 | `pg_dump` を直接実行 | DB 全体をダンプしサーバー上に7日分保持。手元PCが毎日04:00に最新分を取得（systemd ユーザータイマー） |
 
 HTTPS は Caddy 2.11（公式バイナリ）で終端しています。DuckDNS の無料サブドメインに HTTP-01 で証明書を発行し、更新も自動です。外から動いているか確かめるには `https://memory-api-jp.duckdns.org/healthz` を叩いてください。
+
+なお node は既定で全インターフェースの 3000 番を開けますが、さくらのVPS のパケットフィルタ（または firewalld）で 3000 番を閉じ、外から届くのを Caddy の 443 番（と証明書取得の 80 番）だけにしています。閉じないと TLS を通らない平文の HTTP で API に届いてしまうためです。
 
 ## Vercel へのデプロイ（旧構成）
 
@@ -257,7 +263,7 @@ EMBEDDING_API_KEY=... EMBEDDING_MODEL=gemini-embedding-001 npm run eval
 
 「この質問ならこの記憶が出てほしい」という組を CSV で30問用意しています。1位に正解が来る割合が0.7、3位以内に入る割合が0.9を下回ったら、検収をやり直します（ADR-0001）。30問に満たないときは参考値として表示します。
 
-現在の成績は **1位正解 28/30、3位以内 30/30（合格。0004 の改善を反映した後）** です。`npm run eval:json` で機械が読みやすい形式の出力に、`npm run eval:compare` で新旧2つの構成の比較（t検定と、必要な問題数の目安つき）になります。
+現在の成績は **1位正解 28/30、3位以内 30/30（合格）** です。2026-12-11 に検索側をさくらのAI Engine の `preview/Qwen3-Embedding-4B-FP16` へ切り替える前の比較（`npm run eval:compare`、旧環境DB・有効529件）では 1位 28/30・3位以内 30/30・MRR 0.9611→0.9667、対応のある t 検定で p=0.88（有意差なし）で、「落ちなかった」ことを確認してから `INDEX_SWITCH_ACTIVE=next` にしました。`npm run eval:json` で機械が読みやすい形式の出力に、`npm run eval:compare` で新旧2つの構成の比較（t検定と、必要な問題数の目安つき）になります。
 
 直近7日の指標（`writes_7d` / `reads_7d` / `zero_rate_7d`）は、毎日の `audit-export` の応答にも含まれ、ジャーナルに日ごとに記録されます。
 
