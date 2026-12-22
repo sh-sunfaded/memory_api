@@ -65,7 +65,6 @@ PostgreSQL は VPS 上のものでも Neon でも手順は同じです（詳し�
 - **書き込みの入口**: GitHub の issue フォーム（`.github/ISSUE_TEMPLATE/memory.yml`）→ 同期bot（webhook。GitHub → API の一方向）
 - **読み出しの入口**: MCP（`POST /mcp`。streamable HTTP 2025-06-18、ステートレス。ADR-0014）と Slack の `/why`。MCP のツール定義はサーバー本体が正で、`npm run mcp` で tools.json も生成できます
 - **テスト**: vitest で251件。DB 不要の unit テストと DB が必要なテストはファイル名で分けています（[テストの実行](#テストの実行)）
-- **品質検査**: SonarCloud（SonarQube Cloud）で静的解析と Quality Gate を運用しています
 
 ## データベースの準備 (PostgreSQL)
 
